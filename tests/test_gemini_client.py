@@ -121,8 +121,10 @@ def test_translate_builds_payload_and_filters_translations(monkeypatch, fixed_da
     assert payload["generationConfig"] == {
         "responseMimeType": "application/json",
         "responseSchema": TRANSLATION_SCHEMA,
+        "maxOutputTokens": 1024,
         "thinkingConfig": {"thinkingLevel": "minimal"},
     }
+    assert "romanized Nepali" in payload["systemInstruction"]["parts"][0]["text"]
 
 
 def test_translate_skips_request_when_no_targets(monkeypatch, fixed_datetime):

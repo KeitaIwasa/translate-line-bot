@@ -1,0 +1,382 @@
+"""翻訳文が投稿できる形かを、本文の意味を見ずに確かめる。
+
+言語ごとの期待する文字体系は表で持つ。表に無い言語コードは通す。
+繰り返しと異常な長さだけは、言語に関係なく落とす。
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+
+from .japanese_common_kanji import is_common_japanese_kanji
+
+# 同じ文字または n-gram がこれ回以上、かつこれ文字以上続くときだけ繰り返しとみなす。
+# 4文字×7 の音節ループは越え、笑い声（ha が十回程度）は越えない。
+REPEAT_MIN_COUNT = 6
+REPEAT_MIN_SPAN = 24
+REPEAT_MAX_UNIT = 8
+
+# 短い原文の丁寧な増幅は床で通す。46文字が870文字になるような倍率は落とす。
+# 800文字の案内が数倍になる分は倍率の内側に残す。
+LENGTH_RATIO_LIMIT = 10
+LENGTH_ABSOLUTE_FLOOR = 480
+
+# 対象言語の文の中に残してよいラテン文字（人名や固有名詞）。
+# 期待する文字が一つも無い全文ラテンは、単語1つの名前・笑い声だけ通す。
+LATIN_PROPER_LETTERS = 32
+LATIN_PROPER_RATIO = 0.40
+LATIN_NAME_MAX_LETTERS = 20
+
+# 原文と訳の文字がこの長さ以上で一致したら、訳さずに写したとみなす。
+VERBATIM_MIN_LETTERS = 12
+# 原文にある別文字体系は、引用や名前の短い分だけ許す。文ごとの写しは許さない。
+SOURCE_QUOTE_MAX = 16
+
+_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.\w+\b")
+_MENTION_RE = re.compile(r"[@＠][^\s@＠]+")
+_LATIN_WORD_RE = re.compile(
+    r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+",
+)
+
+
+@dataclass(frozen=True)
+class LanguageScript:
+    """1言語が使ってよい文字体系。"""
+
+    expected: frozenset[str]
+    # 少しだけ混ざってよい体系（韓国語の漢字、中国語の片仮名の固有名詞など）。
+    extra: frozenset[str] = frozenset()
+    extra_limit: int = 0
+    rare_kanji: bool = False
+
+
+@dataclass(frozen=True)
+class OutputVerdict:
+    """通すときは check が空。落とすときは内容を含まない理由だけを持つ。"""
+
+    check: str = ""
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.check
+
+
+_PASS = OutputVerdict()
+
+_LATIN = frozenset({"latin"})
+_HAN = frozenset({"han"})
+_KANA = frozenset({"hiragana", "katakana"})
+
+
+def _script(
+    expected: frozenset[str],
+    *,
+    extra: frozenset[str] = frozenset(),
+    extra_limit: int = 0,
+    rare_kanji: bool = False,
+) -> LanguageScript:
+    return LanguageScript(expected, extra, extra_limit, rare_kanji)
+
+
+# 新しい言語はここに1行足す。無いコードは文字体系を見ない。
+_LANGUAGE_SCRIPTS: dict[str, LanguageScript] = {
+    "ja": _script(frozenset({"hiragana", "katakana", "han"}), rare_kanji=True),
+    "zh": _script(_HAN, extra=_KANA, extra_limit=6),
+    "zh-cn": _script(_HAN, extra=_KANA, extra_limit=6),
+    "zh-tw": _script(_HAN, extra=_KANA, extra_limit=6),
+    "yue": _script(_HAN, extra=_KANA, extra_limit=6),
+    "ko": _script(frozenset({"hangul"}), extra=_HAN, extra_limit=8),
+    "th": _script(frozenset({"thai"})),
+    "lo": _script(frozenset({"lao"})),
+    "km": _script(frozenset({"khmer"})),
+    "my": _script(frozenset({"myanmar"})),
+    "ne": _script(frozenset({"devanagari"})),
+    "hi": _script(frozenset({"devanagari"})),
+    "mr": _script(frozenset({"devanagari"})),
+    "bn": _script(frozenset({"bengali"})),
+    "ta": _script(frozenset({"tamil"})),
+    "si": _script(frozenset({"sinhala"})),
+    "ar": _script(frozenset({"arabic"})),
+    "fa": _script(frozenset({"arabic"})),
+    "ur": _script(frozenset({"arabic"})),
+    "he": _script(frozenset({"hebrew"})),
+    "el": _script(frozenset({"greek"})),
+    "ru": _script(frozenset({"cyrillic"})),
+    "uk": _script(frozenset({"cyrillic"})),
+    "en": _script(_LATIN),
+    "id": _script(_LATIN),
+    "ms": _script(_LATIN),
+    "vi": _script(_LATIN),
+    "tl": _script(_LATIN),
+    "fr": _script(_LATIN),
+    "de": _script(_LATIN),
+    "es": _script(_LATIN),
+    "pt": _script(_LATIN),
+    "it": _script(_LATIN),
+    "tr": _script(_LATIN),
+    "pl": _script(_LATIN),
+    "nl": _script(_LATIN),
+    "sv": _script(_LATIN),
+    "da": _script(_LATIN),
+    "fi": _script(_LATIN),
+    "no": _script(_LATIN),
+    "cs": _script(_LATIN),
+    "ro": _script(_LATIN),
+    "hu": _script(_LATIN),
+    "sw": _script(_LATIN),
+}
+
+_LANGUAGE_ALIASES = {
+    "zh-hans": "zh",
+    "zh-sg": "zh",
+    "zh-hant": "zh-tw",
+    "zh-hk": "zh-tw",
+    "zh-mo": "zh-tw",
+    "fil": "tl",
+    "nb": "no",
+    "nn": "no",
+}
+
+
+def language_script(language: str) -> LanguageScript | None:
+    """言語コードの文字体系。未登録なら None（文字体系では落とさない）。"""
+
+    code = (language or "").strip().lower().replace("_", "-")
+    if not code:
+        return None
+    code = _LANGUAGE_ALIASES.get(code, code)
+    policy = _LANGUAGE_SCRIPTS.get(code)
+    if policy is not None:
+        return policy
+    primary = code.split("-", 1)[0]
+    if primary == "zh":
+        return _LANGUAGE_SCRIPTS["zh"]
+    return _LANGUAGE_SCRIPTS.get(primary)
+
+
+def inspect_translation(source: str, translated: str, language: str) -> OutputVerdict:
+    """訳を投稿してよければ空の判定、ダメなら理由を返す。本文は返さない。"""
+
+    text = translated or ""
+    original = source or ""
+    compact = _compact_letters(text)
+    repetition = _repetition(compact, _compact_letters(original))
+    if repetition is not None:
+        return repetition
+    if _too_long(original, text):
+        return OutputVerdict("length", "")
+    policy = language_script(language)
+    if policy is None:
+        return _PASS
+    if _is_verbatim_copy(original, text):
+        return OutputVerdict("verbatim_copy", "")
+    script_verdict = _script_verdict(original, text, policy)
+    if script_verdict is not None:
+        return script_verdict
+    if policy.rare_kanji:
+        rare = _rare_kanji(original, text)
+        if rare is not None:
+            return rare
+    return _PASS
+
+
+def _too_long(source: str, translated: str) -> bool:
+    limit = max(LENGTH_ABSOLUTE_FLOOR, len(source) * LENGTH_RATIO_LIMIT)
+    return len(translated) > limit
+
+
+def _compact_letters(text: str) -> str:
+    """繰り返し検出用に、文字と結合記号だけを残す。"""
+
+    return "".join(
+        char
+        for char in text
+        if unicodedata.category(char).startswith(("L", "M"))
+    )
+
+
+def _repetition(compact: str, source_compact: str) -> OutputVerdict | None:
+    if len(compact) < REPEAT_MIN_SPAN:
+        return None
+    max_unit = min(REPEAT_MAX_UNIT, len(compact) // REPEAT_MIN_COUNT)
+    for unit in range(1, max_unit + 1):
+        for offset in range(unit):
+            count = 1
+            previous = compact[offset : offset + unit]
+            index = offset + unit
+            while index + unit <= len(compact):
+                chunk = compact[index : index + unit]
+                if chunk == previous and chunk:
+                    count += 1
+                    span = count * unit
+                    if count >= REPEAT_MIN_COUNT and span >= REPEAT_MIN_SPAN:
+                        # 原文自身が同じ繰り返しなら、訳がそれを写していても落とさない。
+                        if chunk * count not in source_compact:
+                            return OutputVerdict("repetition", f"unit={unit}")
+                else:
+                    count = 1
+                    previous = chunk
+                index += unit
+    return None
+
+
+def _is_verbatim_copy(source: str, translated: str) -> bool:
+    original = _fold_letters(source)
+    copy = _fold_letters(translated)
+    return len(original) >= VERBATIM_MIN_LETTERS and original == copy
+
+
+def _fold_letters(text: str) -> str:
+    return "".join(
+        char.casefold()
+        for char in text
+        if unicodedata.category(char).startswith("L")
+    )
+
+
+def _strip_unscored(text: str) -> str:
+    blanked = _URL_RE.sub(" ", text)
+    blanked = _EMAIL_RE.sub(" ", blanked)
+    return _MENTION_RE.sub(" ", blanked)
+
+
+def _script_of(char: str) -> str | None:
+    if not unicodedata.category(char).startswith("L"):
+        return None
+    code = ord(char)
+    if 0x3040 <= code <= 0x309F:
+        return "hiragana"
+    if 0x30A0 <= code <= 0x30FF or 0x31F0 <= code <= 0x31FF or 0xFF66 <= code <= 0xFF9D:
+        return "katakana"
+    if (
+        0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x20000 <= code <= 0x3FFFF
+    ):
+        return "han"
+    if (
+        0xAC00 <= code <= 0xD7AF
+        or 0x1100 <= code <= 0x11FF
+        or 0x3130 <= code <= 0x318F
+        or 0xA960 <= code <= 0xA97F
+        or 0xD7B0 <= code <= 0xD7FF
+    ):
+        return "hangul"
+    if 0x0E00 <= code <= 0x0E7F:
+        return "thai"
+    if 0x0E80 <= code <= 0x0EFF:
+        return "lao"
+    if 0x1780 <= code <= 0x17FF or 0x19E0 <= code <= 0x19FF:
+        return "khmer"
+    if 0x1000 <= code <= 0x109F or 0xAA60 <= code <= 0xAA7F or 0xA9E0 <= code <= 0xA9FF:
+        return "myanmar"
+    if 0x0900 <= code <= 0x097F or 0xA8E0 <= code <= 0xA8FF:
+        return "devanagari"
+    if 0x0980 <= code <= 0x09FF:
+        return "bengali"
+    if 0x0B80 <= code <= 0x0BFF:
+        return "tamil"
+    if 0x0D80 <= code <= 0x0DFF:
+        return "sinhala"
+    if (
+        0x0600 <= code <= 0x06FF
+        or 0x0750 <= code <= 0x077F
+        or 0x08A0 <= code <= 0x08FF
+        or 0xFB50 <= code <= 0xFDFF
+        or 0xFE70 <= code <= 0xFEFF
+    ):
+        return "arabic"
+    if 0x0590 <= code <= 0x05FF or 0xFB1D <= code <= 0xFB4F:
+        return "hebrew"
+    if 0x0370 <= code <= 0x03FF or 0x1F00 <= code <= 0x1FFF:
+        return "greek"
+    if 0x0400 <= code <= 0x04FF or 0x0500 <= code <= 0x052F or 0xA640 <= code <= 0xA69F:
+        return "cyrillic"
+    if _is_latin(code):
+        return "latin"
+    return "other"
+
+
+def _is_latin(code: int) -> bool:
+    if 0x41 <= code <= 0x5A or 0x61 <= code <= 0x7A:
+        return True
+    if 0xC0 <= code <= 0x24F:
+        return True
+    if 0x1E00 <= code <= 0x1EFF:
+        return True
+    if 0xFF21 <= code <= 0xFF3A or 0xFF41 <= code <= 0xFF5A:
+        return True
+    return False
+
+
+def _script_verdict(source: str, translated: str, policy: LanguageScript) -> OutputVerdict | None:
+    scored = _strip_unscored(translated)
+    source_chars = set(source)
+    expected_count = 0
+    latin_count = 0
+    quoted = 0
+    extra_counts: dict[str, int] = {}
+    foreign_counts: dict[str, int] = {}
+    for char in scored:
+        script = _script_of(char)
+        if script is None:
+            continue
+        if script in policy.expected:
+            expected_count += 1
+            continue
+        if script == "latin" and "latin" not in policy.expected:
+            latin_count += 1
+            continue
+        # 原文にある字（引用や名前）は、短い分だけ別文字体系でも数えない。
+        if char in source_chars and quoted < SOURCE_QUOTE_MAX:
+            quoted += 1
+            continue
+        if script in policy.extra:
+            extra_counts[script] = extra_counts.get(script, 0) + 1
+            continue
+        foreign_counts[script] = foreign_counts.get(script, 0) + 1
+
+    if foreign_counts:
+        script = max(foreign_counts, key=foreign_counts.get)
+        return OutputVerdict("foreign_script", script)
+    for script, count in extra_counts.items():
+        if count > policy.extra_limit:
+            return OutputVerdict("foreign_script", script)
+    if expected_count == 0:
+        extra_total = sum(extra_counts.values())
+        if latin_count == 0 and extra_total == 0:
+            return None
+        if extra_total == 0 and _is_single_latin_token(scored, latin_count):
+            return None
+        return OutputVerdict("missing_script", "latin" if latin_count else "other")
+    if "latin" not in policy.expected and latin_count:
+        allowance = max(LATIN_PROPER_LETTERS, int((expected_count + latin_count) * LATIN_PROPER_RATIO))
+        if latin_count > allowance:
+            return OutputVerdict("foreign_script", "latin")
+    return None
+
+
+def _is_single_latin_token(text: str, latin_count: int) -> bool:
+    words = _LATIN_WORD_RE.findall(text)
+    return len(words) == 1 and latin_count <= LATIN_NAME_MAX_LETTERS
+
+
+def _rare_kanji(source: str, translated: str) -> OutputVerdict | None:
+    """原文に無い、常用範囲の外の漢字があれば落とす。"""
+
+    allowed = set(unicodedata.normalize("NFKC", source))
+    for char in unicodedata.normalize("NFKC", translated):
+        code = ord(char)
+        if not (0x3400 <= code <= 0x9FFF or 0x20000 <= code <= 0x3FFFF):
+            continue
+        if char in allowed:
+            continue
+        if 0x4E00 <= code <= 0x9FFF and is_common_japanese_kanji(char):
+            continue
+        return OutputVerdict("rare_kanji", "han")
+    return None
