@@ -11,8 +11,9 @@ import requests
 
 from src.domain.models import TranslationRequest, TranslationResult
 from src.domain.ports import TranslationPort
+from src.domain.services.translation_output_guard import OutputVerdict, inspect_translation
 from src.infra.gemini_errors import GeminiRateLimitError
-from src.infra.gemini_generation_config import build_generation_config
+from src.infra.gemini_generation_config import build_generation_config, output_token_budget
 from src.infra.provider_failure import post_gemini
 from src.infra.translation_schema import TRANSLATION_SCHEMA
 from src.presentation.reply_formatter import strip_spurious_boundary_cjk
@@ -63,9 +64,20 @@ Requirements:
 * Produce natural interpretations that match each user's tone and the conversational context.
 * If the source message mixes languages, write each target as one complete, natural sentence entirely in that target language. Translate every part, including words already written in the target language.
 * Do not copy, quote, or directly reproduce the source_message.text in the translation output; return only the translated text for each target language.
+* The source may be written in Latin letters even when that is not the language's usual script (romanized Nepali or Hindi, Thai karaoke spelling, Japanese romaji, and similar). Translate the meaning into each target language. Do not transliterate, and do not copy the source wording.
+* If the source is only a name, laughter, or an emoji, keep the translation short.
 * Preserve every line break in source_message.text. When the source is a numbered or bulleted list, keep one item per line in every translation. Do not merge list items into a single paragraph, and do not drop blank lines between paragraphs.
 * Output only a JSON object that conforms to the specified JSON Schema.
 * Do NOT include context_messages or target_languages in the output JSON.
+""".strip()
+
+# 1回目が文字体系・繰り返し・長さ・MAX_TOKENS で落ちたときの再指示。
+RETRY_INSTRUCTION = """
+The previous translation was unusable. Translate again and follow these extra rules:
+* Use only the usual script of each target language. Do not mix in characters from other scripts.
+* Do not repeat the same character, syllable, or word.
+* Keep each translation close to the length of the source.
+* Translate the meaning. Do not transliterate and do not copy the source.
 """.strip()
 
 
@@ -87,6 +99,27 @@ def _visible_response_text(body: dict) -> str:
         if stripped.startswith("{") or stripped.startswith("["):
             return text
     return visible[-1]
+
+
+def _finish_reason(body: dict) -> str:
+    try:
+        candidates = body["candidates"]
+        reason = candidates[0].get("finishReason") if isinstance(candidates[0], dict) else ""
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return ""
+    if not isinstance(reason, str):
+        return ""
+    return reason.strip().upper()
+
+
+@dataclass(frozen=True)
+class _ParsedGeneration:
+    """1回の生成。本文は持たず、判定と訳だけを残す。"""
+
+    finish_reason: str
+    results: list[TranslationResult]
+    failure: str
+    output_len: int
 
 
 @dataclass(frozen=True)
@@ -126,60 +159,42 @@ class GeminiTranslationAdapter(TranslationPort):
             for msg in request.context_messages
         ]
 
-        payload = self._build_payload(source, context, list(request.candidate_languages))
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
-
-        logger.debug(
-            "Gemini request prepared | model=%s targets=%s context_count=%s",
-            self._model,
-            list(request.candidate_languages),
-            len(context),
+        targets = list(request.candidate_languages)
+        source_text = _truncate_with_ellipsis(source.text, 800)
+        first = self._generate(
+            source,
+            context,
+            targets,
+            source_text=source_text,
+            strict=False,
+            token_multiplier=1,
         )
-
-        started = time.perf_counter()
-        try:
-            response = post_gemini(
-                self._session,
-                model=self._model,
-                url=url,
-                params={"key": self._api_key},
-                payload=payload,
-                timeout=self._timeout,
+        accepted, rejected = self._split_results(source_text, first)
+        if first.failure or rejected:
+            # 品質の落ちはここだけで1回やり直す。例外にすると外側の再試行と重なる。
+            retry_targets = rejected or targets
+            multiplier = 2 if first.failure == "max_tokens" else 1
+            second = self._generate(
+                source,
+                context,
+                retry_targets,
+                source_text=source_text,
+                strict=True,
+                token_multiplier=multiplier,
             )
-        finally:
-            logger.info(
-                "Gemini call | model=%s elapsed_ms=%.2f targets=%s",
-                self._model,
-                (time.perf_counter() - started) * 1000,
-                len(request.candidate_languages),
-            )
-
-        body = response.json()
-        try:
-            part_text = _visible_response_text(body)
-        except (KeyError, IndexError, TypeError) as exc:
-            logger.error("Gemini response format invalid | model=%s", self._model)
-            raise ValueError("Unexpected Gemini response format") from exc
-
-        data = json.loads(part_text)
-
-        translations = data.get("translations", [])
-        allowed = {lang.lower() for lang in request.candidate_languages}
-        results = [
-            TranslationResult(
-                lang=item["lang"],
-                text=strip_spurious_boundary_cjk(request.message_text, item["text"]),
-            )
-            for item in translations
-            if item.get("lang") and item.get("text") and item["lang"].lower() in allowed
-        ]
+            accepted_retry, _rejected_retry = self._split_results(source_text, second)
+            retry_codes = {lang.lower() for lang in retry_targets}
+            accepted = [
+                item for item in accepted if item.lang.lower() not in retry_codes
+            ] + accepted_retry
+        ordered = self._in_target_order(targets, accepted)
         logger.info(
             "Gemini translations parsed | model=%s count=%s langs=%s",
             self._model,
-            len(results),
-            [item.lang for item in results],
+            len(ordered),
+            [item.lang for item in ordered],
         )
-        return results
+        return ordered
 
     def translate_ui_strings(self, texts: Sequence[str], target_language: str) -> List[str]:
         """複数のUI文言を1回のGemini呼び出しで翻訳する。
@@ -212,7 +227,11 @@ class GeminiTranslationAdapter(TranslationPort):
                     ],
                 }
             ],
-            "generationConfig": build_generation_config(self._model, UI_BATCH_SCHEMA),
+            "generationConfig": build_generation_config(
+                self._model,
+                UI_BATCH_SCHEMA,
+                max_output_tokens=output_token_budget(sum(len(text) for text in originals), 1),
+            ),
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
         started = time.perf_counter()
@@ -249,25 +268,183 @@ class GeminiTranslationAdapter(TranslationPort):
             raise ValueError("UI batch response had no translations")
         return [by_id.get(str(index), originals[index]) for index in range(len(originals))]
 
+    def _generate(
+        self,
+        source_message: _SourceMessage,
+        context_messages: Iterable[_ContextMessage],
+        target_languages: List[str],
+        *,
+        source_text: str,
+        strict: bool,
+        token_multiplier: int,
+    ) -> _ParsedGeneration:
+        budget = output_token_budget(len(source_text), len(target_languages), multiplier=token_multiplier)
+        payload = self._build_payload(
+            source_message,
+            context_messages,
+            target_languages,
+            strict=strict,
+            max_output_tokens=budget,
+        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
+        logger.debug(
+            "Gemini request prepared | model=%s targets=%s strict=%s max_output_tokens=%s",
+            self._model,
+            target_languages,
+            strict,
+            budget,
+        )
+        started = time.perf_counter()
+        try:
+            response = post_gemini(
+                self._session,
+                model=self._model,
+                url=url,
+                params={"key": self._api_key},
+                payload=payload,
+                timeout=self._timeout,
+            )
+        finally:
+            logger.info(
+                "Gemini call | model=%s elapsed_ms=%.2f targets=%s max_output_tokens=%s strict=%s",
+                self._model,
+                (time.perf_counter() - started) * 1000,
+                len(target_languages),
+                budget,
+                strict,
+            )
+        return self._parse_generation(response.json(), target_languages, source_text)
+
+    def _parse_generation(
+        self,
+        body: dict,
+        target_languages: Sequence[str],
+        source_text: str,
+    ) -> _ParsedGeneration:
+        finish = _finish_reason(body) if isinstance(body, dict) else ""
+        try:
+            part_text = _visible_response_text(body)
+        except (KeyError, IndexError, TypeError):
+            failure = "max_tokens" if finish == "MAX_TOKENS" else "unparseable"
+            self._log_rejection(
+                lang="",
+                verdict=OutputVerdict(failure, ""),
+                source_len=len(source_text),
+                output_len=0,
+                finish_reason=finish,
+            )
+            return _ParsedGeneration(finish, [], failure, 0)
+        if finish == "MAX_TOKENS":
+            # 途中で切れた JSON は、一部が正しく見えても使わない。
+            self._log_rejection(
+                lang="",
+                verdict=OutputVerdict("max_tokens", ""),
+                source_len=len(source_text),
+                output_len=len(part_text),
+                finish_reason=finish,
+            )
+            return _ParsedGeneration(finish, [], "max_tokens", len(part_text))
+        try:
+            data = json.loads(part_text)
+        except json.JSONDecodeError:
+            self._log_rejection(
+                lang="",
+                verdict=OutputVerdict("unparseable", ""),
+                source_len=len(source_text),
+                output_len=len(part_text),
+                finish_reason=finish,
+            )
+            return _ParsedGeneration(finish, [], "unparseable", len(part_text))
+        translations = data.get("translations", []) if isinstance(data, dict) else []
+        if not isinstance(translations, list):
+            translations = []
+        allowed = {lang.lower() for lang in target_languages}
+        results = [
+            TranslationResult(
+                lang=str(item["lang"]),
+                text=strip_spurious_boundary_cjk(source_text, str(item["text"])),
+            )
+            for item in translations
+            if isinstance(item, dict)
+            and item.get("lang")
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+            and str(item["lang"]).lower() in allowed
+        ]
+        return _ParsedGeneration(finish, results, "", len(part_text))
+
+    def _split_results(
+        self,
+        source_text: str,
+        generation: _ParsedGeneration,
+    ) -> tuple[list[TranslationResult], list[str]]:
+        """通った訳と、落とす言語コードを分ける。生成全体の失敗は全言語を落とす。"""
+
+        if generation.failure:
+            return [], []
+        accepted: list[TranslationResult] = []
+        rejected: list[str] = []
+        for item in generation.results:
+            verdict = inspect_translation(source_text, item.text, item.lang)
+            if verdict.ok and item.text.strip():
+                accepted.append(item)
+                continue
+            if verdict.ok:
+                verdict = OutputVerdict("empty", "")
+            self._log_rejection(
+                lang=item.lang,
+                verdict=verdict,
+                source_len=len(source_text),
+                output_len=len(item.text),
+                finish_reason=generation.finish_reason,
+            )
+            rejected.append(item.lang)
+        return accepted, rejected
+
+    def _log_rejection(
+        self,
+        *,
+        lang: str,
+        verdict: OutputVerdict,
+        source_len: int,
+        output_len: int,
+        finish_reason: str,
+    ) -> None:
+        # 原文も訳も出さない。言語、落ちた検査、長さ、終了理由だけ。
+        logger.info(
+            "Translation output rejected | lang=%s check=%s detail=%s source_len=%s output_len=%s finish_reason=%s",
+            lang,
+            verdict.check,
+            verdict.detail,
+            source_len,
+            output_len,
+            finish_reason,
+        )
+
+    @staticmethod
+    def _in_target_order(
+        target_languages: Sequence[str],
+        results: list[TranslationResult],
+    ) -> list[TranslationResult]:
+        by_lang: dict[str, TranslationResult] = {}
+        for item in results:
+            by_lang[item.lang.lower()] = item
+        return [by_lang[lang.lower()] for lang in target_languages if lang.lower() in by_lang]
+
     def _build_payload(
         self,
         source_message: _SourceMessage,
         context_messages: Iterable[_ContextMessage],
         target_languages: List[str],
+        *,
+        strict: bool = False,
+        max_output_tokens: int | None = None,
     ) -> dict:
-        def _truncate_with_ellipsis(text: str, limit: int) -> str:
-            if len(text) <= limit:
-                return text
-            # オーバー分を省き、末尾に省略記号を付与して上限を守る
-            return text[: max(limit - 3, 0)] + "..."
-
-        def _format_timestamp(dt: datetime) -> str:
-            return dt.strftime("%Y-%m-%d %H:%M:%S")
-
+        instruction = SYSTEM_INSTRUCTION if not strict else f"{SYSTEM_INSTRUCTION}\n\n{RETRY_INSTRUCTION}"
         truncated_source_text = _truncate_with_ellipsis(source_message.text, 800)
 
         payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "systemInstruction": {"parts": [{"text": instruction}]},
             "contents": [
                 {
                     "role": "user",
@@ -296,6 +473,22 @@ class GeminiTranslationAdapter(TranslationPort):
                     ],
                 }
             ],
-            "generationConfig": build_generation_config(self._model, TRANSLATION_SCHEMA),
+            "generationConfig": build_generation_config(
+                self._model,
+                TRANSLATION_SCHEMA,
+                max_output_tokens=max_output_tokens,
+                temperature=0 if strict else None,
+            ),
         }
         return payload
+
+
+def _truncate_with_ellipsis(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    # オーバー分を省き、末尾に省略記号を付与して上限を守る
+    return text[: max(limit - 3, 0)] + "..."
+
+
+def _format_timestamp(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
