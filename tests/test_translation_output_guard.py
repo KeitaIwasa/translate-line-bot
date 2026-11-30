@@ -327,6 +327,9 @@ def test_well_formed_hangul_without_a_loop_is_not_treated_as_nonsense():
 def test_names_emoji_numbers_and_urls_pass():
     assert inspect_translation("Sita", "Sita", "ne").ok
     assert inspect_translation("John", "John", "th").ok
+    assert inspect_translation("Christopher Johnson", "Christopher Johnson", "ja").ok
+    assert inspect_translation("Leonardo da Vinci", "Leonardo da Vinci", "ne").ok
+    assert inspect_translation("malai thaha chaina", "malai thaha chaina", "ne").check == "verbatim_copy"
     assert inspect_translation("😊", "😊🎉", "ja").ok
     assert inspect_translation("2026", "2026-11-27", "th").ok
     assert inspect_translation(
@@ -350,6 +353,13 @@ def test_source_that_already_repeats_does_not_make_the_translation_fail():
     source = "あも" * 20
     # 原文と同じループに、訳としての語が付いても繰り返しでは落とさない。
     assert inspect_translation(source, source + "です", "ja").ok
+
+
+def test_japanese_iteration_mark_is_allowed():
+    assert inspect_translation("Sometimes I go there", "時々そこへ行きます。", "ja").ok
+    assert inspect_translation("various people", "人々が来ます。", "ja").ok
+    assert inspect_translation("deadline", "〆切は明日です。", "ja").ok
+    assert inspect_translation("malai thaha chaina", "मलाई々", "ne").check == "foreign_script"
 
 
 def test_common_kanji_pass_and_lookalikes_do_not():

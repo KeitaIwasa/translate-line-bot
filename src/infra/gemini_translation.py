@@ -98,7 +98,7 @@ def _visible_response_text(body: dict) -> str:
         stripped = text.strip()
         if stripped.startswith("{") or stripped.startswith("["):
             return text
-        return visible[-1]
+    return visible[-1]
 
 
 def _finish_reason(body: dict) -> str:

@@ -30,7 +30,9 @@ LATIN_PROPER_RATIO = 0.40
 LATIN_NAME_MAX_LETTERS = 20
 
 # 原文と訳の文字がこの長さ以上で一致したら、訳さずに写したとみなす。
+# 大文字の名前（Christopher Johnson など）は訳さずに残すので、ここから外す。
 VERBATIM_MIN_LETTERS = 12
+NAME_MAX_WORDS = 4
 # 原文にある別文字体系は、引用や名前の短い分だけ許す。文ごとの写しは許さない。
 SOURCE_QUOTE_MAX = 16
 
@@ -39,6 +41,29 @@ _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.\w+\b")
 _MENTION_RE = re.compile(r"[@＠][^\s@＠]+")
 _LATIN_WORD_RE = re.compile(
     r"[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+",
+)
+# 名前の中にだけ出る小文字（Leonardo da Vinci の da など）。
+_NAME_PARTICLES = frozenset(
+    {
+        "al",
+        "bin",
+        "da",
+        "de",
+        "del",
+        "della",
+        "di",
+        "ibn",
+        "la",
+        "le",
+        "mac",
+        "mc",
+        "of",
+        "st",
+        "the",
+        "van",
+        "von",
+        "y",
+    }
 )
 
 
@@ -225,9 +250,33 @@ def _repetition(compact: str, source_compact: str) -> OutputVerdict | None:
 
 
 def _is_verbatim_copy(source: str, translated: str) -> bool:
+    if _is_proper_noun_only(translated):
+        return False
     original = _fold_letters(source)
     copy = _fold_letters(translated)
     return len(original) >= VERBATIM_MIN_LETTERS and original == copy
+
+
+def _is_proper_noun_only(text: str) -> bool:
+    """訳全体が、大文字で始まる短い名前なら True。小文字の文は名前にしない。"""
+
+    scored = _strip_unscored(text)
+    for char in scored:
+        script = _script_of(char)
+        if script is not None and script != "latin":
+            return False
+    words = _LATIN_WORD_RE.findall(scored)
+    if not words or len(words) > NAME_MAX_WORDS:
+        return False
+    titled = 0
+    for word in words:
+        if word.casefold() in _NAME_PARTICLES and word[:1].islower():
+            continue
+        if word[:1].isupper():
+            titled += 1
+            continue
+        return False
+    return titled >= 1
 
 
 def _fold_letters(text: str) -> str:
@@ -248,6 +297,9 @@ def _script_of(char: str) -> str | None:
     if not unicodedata.category(char).startswith("L"):
         return None
     code = ord(char)
+    # 々〆〻 は漢字の踊り字・締めの記号。かな・漢字のブロックの外にある。
+    if code in (0x3005, 0x3006, 0x303B):
+        return "han"
     if 0x3040 <= code <= 0x309F:
         return "hiragana"
     if 0x30A0 <= code <= 0x30FF or 0x31F0 <= code <= 0x31FF or 0xFF66 <= code <= 0xFF9D:
@@ -351,7 +403,9 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
         extra_total = sum(extra_counts.values())
         if latin_count == 0 and extra_total == 0:
             return None
-        if extra_total == 0 and _is_single_latin_token(scored, latin_count):
+        if extra_total == 0 and (
+            _is_single_latin_token(scored, latin_count) or _is_proper_noun_only(scored)
+        ):
             return None
         return OutputVerdict("missing_script", "latin" if latin_count else "other")
     if "latin" not in policy.expected and latin_count:
