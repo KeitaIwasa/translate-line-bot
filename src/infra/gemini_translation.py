@@ -13,6 +13,7 @@ from src.domain.models import TranslationRequest, TranslationResult
 from src.domain.ports import TranslationPort
 from src.domain.services.translation_output_guard import (
     OutputVerdict,
+    STRAY_LATIN_CHECK,
     count_non_ascii_letter_escapes,
     escaped_compact_needs_retry,
     inspect_translation,
@@ -26,6 +27,9 @@ from src.infra.translation_schema import TRANSLATION_SCHEMA
 from src.presentation.reply_formatter import strip_spurious_boundary_cjk
 
 logger = logging.getLogger(__name__)
+
+# この検査だけは、厳しい再指示の2回目も同じなら訳を残す。
+_SOFT_CHECKS = frozenset({STRAY_LATIN_CHECK})
 
 UI_BATCH_SYSTEM = """
 You translate short UI strings for a LINE bot subscription menu.
@@ -181,7 +185,7 @@ class GeminiTranslationAdapter(TranslationPort):
             strict=False,
             token_multiplier=1,
         )
-        accepted, rejected = self._split_results(
+        accepted, rejected, deferred = self._split_results(
             source_text,
             first,
             source_language=request.source_language,
@@ -208,18 +212,21 @@ class GeminiTranslationAdapter(TranslationPort):
                 )
             except requests.RequestException as exc:
                 # 通った言語があるのに再試行の通信失敗で全部捨てると、外側が最初からやり直す。
-                if not accepted:
+                # 小文字のラテン単語だけが理由の訳は、通信失敗でも残す。
+                if not accepted and not deferred:
                     raise
+                accepted = _with_deferred(accepted, deferred)
                 _log_quality_retry_kept(
                     accepted=len(accepted),
                     retry_targets=len(retry_targets),
                     exc=exc,
                 )
             else:
-                accepted_retry, rejected_retry = self._split_results(
+                accepted_retry, rejected_retry, _deferred_retry = self._split_results(
                     source_text,
                     second,
                     source_language=request.source_language,
+                    keep_soft=True,
                 )
                 # 再試行がまたエスケープでも、ここではやり直さない。他の検査を通れば残す。
                 self._log_ascii_escapes(
@@ -236,6 +243,8 @@ class GeminiTranslationAdapter(TranslationPort):
                     accepted = [
                         item for item in accepted if item.lang.lower() not in retry_codes
                     ] + accepted_retry
+                # 2回目が他の検査で落ちた言語は、1回目の訳がこの検査だけなら残す。
+                accepted = _with_deferred(accepted, deferred)
         ordered = self._in_target_order(targets, accepted)
         logger.info(
             "Gemini translations parsed | model=%s count=%s langs=%s",
@@ -489,13 +498,20 @@ class GeminiTranslationAdapter(TranslationPort):
         source_text: str,
         generation: _ParsedGeneration,
         source_language: str = "",
-    ) -> tuple[list[TranslationResult], list[str]]:
-        """通った訳と、落とす言語コードを分ける。生成全体の失敗は全言語を落とす。"""
+        *,
+        keep_soft: bool = False,
+    ) -> tuple[list[TranslationResult], list[str], list[TranslationResult]]:
+        """通った訳と、落とす言語コードと、ソフトな検査だけで残した訳を分ける。
+
+        生成全体の失敗は全言語を落とす。
+        keep_soft のときは、ソフトな検査だけが理由の訳を通ったものに入れる。
+        """
 
         if generation.failure:
-            return [], []
+            return [], [], []
         accepted: list[TranslationResult] = []
         rejected: list[str] = []
+        deferred: list[TranslationResult] = []
         for item in generation.results:
             verdict = inspect_translation(
                 source_text,
@@ -515,8 +531,13 @@ class GeminiTranslationAdapter(TranslationPort):
                 output_len=len(item.text),
                 finish_reason=generation.finish_reason,
             )
+            if verdict.check in _SOFT_CHECKS:
+                if keep_soft and item.text.strip():
+                    accepted.append(item)
+                    continue
+                deferred.append(item)
             rejected.append(item.lang)
-        return accepted, rejected
+        return accepted, rejected, deferred
 
     def _log_rejection(
         self,
@@ -644,6 +665,16 @@ def _log_gemini_call(
         visible,
         escaped,
     )
+
+
+def _with_deferred(
+    accepted: list[TranslationResult],
+    deferred: list[TranslationResult],
+) -> list[TranslationResult]:
+    """2回目で埋まらなかった言語は、ソフトな検査だけの1回目の訳で埋める。"""
+
+    present = {item.lang.lower() for item in accepted}
+    return accepted + [item for item in deferred if item.lang.lower() not in present]
 
 
 def _log_quality_retry_kept(*, accepted: int, retry_targets: int, exc: BaseException) -> None:

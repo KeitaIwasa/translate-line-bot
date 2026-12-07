@@ -53,6 +53,44 @@ TOKEN_INFLATION_PER_CHAR = 4
 # 語として並ぶ数（STG の短い応答は見えている文字が16以上）からやり直す。
 ESCAPED_COMPACT_MIN_ESCAPES = 8
 
+# 非ラテン文字の訳に、原文に無い小文字のラテン単語が混ざったときの検査名。
+# 呼び出し側は1回だけやり直し、2回目も同じならその訳を残す。
+STRAY_LATIN_CHECK = "stray_latin"
+# 数字のそばに無くても残す単位。英語の機能語（and など）は入れない。
+_UNIT_WORDS = frozenset(
+    {
+        "kg",
+        "g",
+        "mg",
+        "km",
+        "cm",
+        "mm",
+        "ml",
+        "l",
+        "gb",
+        "mb",
+        "kb",
+        "tb",
+        "hz",
+        "khz",
+        "mhz",
+        "ghz",
+        "px",
+        "dpi",
+        "cal",
+        "kcal",
+        "oz",
+        "lb",
+        "ft",
+        "cc",
+        "kw",
+        "kwh",
+        "mph",
+        "kmh",
+        "db",
+    }
+)
+
 _UNICODE_ESCAPE_RE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
@@ -250,6 +288,9 @@ def inspect_translation(
         rare = _rare_kanji(original, text)
         if rare is not None:
             return rare
+    stray = _stray_latin(original, text, policy)
+    if stray is not None:
+        return stray
     return _PASS
 
 
@@ -528,6 +569,70 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
         if latin_count > allowance:
             return OutputVerdict("foreign_script", "latin")
     return None
+
+
+def _stray_latin(source: str, translated: str, policy: LanguageScript) -> OutputVerdict | None:
+    """非ラテン文字の訳に、原文に無い小文字のラテン単語があれば落とす。
+
+    原文にある語、大文字の名前や略語、数字にくっつく単位は残す。
+    URL・メール・メンションの中は見ない。
+    """
+
+    if "latin" in policy.expected:
+        return None
+    scanned = unicodedata.normalize("NFKC", _strip_unscored(translated))
+    source_words = {
+        word.casefold()
+        for word in _LATIN_WORD_RE.findall(unicodedata.normalize("NFKC", source or ""))
+    }
+    stray = 0
+    for match in _LATIN_WORD_RE.finditer(scanned):
+        word = match.group(0)
+        if _kept_latin_word(word, source_words, _glued_to_digit(scanned, match.start(), match.end())):
+            continue
+        stray += 1
+    if stray <= 0:
+        return None
+    return OutputVerdict(STRAY_LATIN_CHECK, str(stray))
+
+
+def _kept_latin_word(word: str, source_words: set[str], glued_to_digit: bool) -> bool:
+    folded = word.casefold()
+    if folded in source_words or _repeats_source_word(folded, source_words):
+        return True
+    if any(char.isupper() for char in word):
+        return True
+    if folded in _UNIT_WORDS:
+        return True
+    return glued_to_digit
+
+
+def _repeats_source_word(word: str, source_words: set[str]) -> bool:
+    """haha を hahaha と伸ばしただけの笑い声なら True。"""
+
+    for source_word in source_words:
+        if len(source_word) < 2 or not word.startswith(source_word):
+            continue
+        rest = word
+        while rest.startswith(source_word):
+            rest = rest[len(source_word) :]
+        if rest == "" or source_word.startswith(rest):
+            return True
+    return False
+
+
+def _glued_to_digit(text: str, start: int, end: int) -> bool:
+    """3pm や 5 kg のように、単語が数字にくっついていれば True。"""
+
+    if start > 0 and text[start - 1].isdigit():
+        return True
+    if end < len(text) and text[end].isdigit():
+        return True
+    if start >= 2 and text[start - 1].isspace() and text[start - 2].isdigit():
+        return True
+    if end + 1 < len(text) and text[end].isspace() and text[end + 1].isdigit():
+        return True
+    return False
 
 
 def _quoted_output_is_untranslated(quoted_other: int, other_non_latin: int) -> bool:

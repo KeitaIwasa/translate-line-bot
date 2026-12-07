@@ -889,6 +889,76 @@ def test_escaped_retry_that_fails_the_guard_keeps_the_first_translation():
     assert len(session.calls) == 2
 
 
+def test_lowercase_latin_words_in_a_non_latin_script_are_retried_once(caplog):
+    caplog.set_level(logging.INFO)
+    source = "お疲れさまです、また明日"
+    bad = "ทำงาน and วันนี้ พรเจอกันใหม่ครับ"
+    assert inspect_translation(source, bad, "th").check == "stray_latin"
+    clean = "วันนี้เหนื่อยมาก พรุ่งนี้เจอกันครับ"
+    english = "Good work today, see you tomorrow."
+    japanese = "今日はお疲れさまです。また明日。"
+    assert inspect_translation(source, clean, "th").ok
+    assert inspect_translation(source, english, "en").ok
+    assert inspect_translation(source, japanese, "ja").ok
+    assert inspect_translation(source, "พรุ่งนี้ Zoom ครับ", "th").ok
+    assert inspect_translation(source, "ส่ง PDF กับ LINE มาครับ", "th").ok
+    assert inspect_translation("会議は3pmです", "ประชุม 3pm ครับ", "th").ok
+    assert inspect_translation("体重は50kgです", "น้ำหนัก 50 kg", "th").ok
+    assert inspect_translation(source, "明日はZoomで会いましょう。", "ja").ok
+    assert inspect_translation(source, "내일 PDF를 보내 주세요.", "ko").ok
+    assert inspect_translation("See you and thanks", "and พรุ่งนี้ครับ", "th").ok
+    assert inspect_translation(source, "วันนี้ and พรุ่งนี้", "th").check == "stray_latin"
+    assert inspect_translation(source, "今日は and また明日", "ja").check == "stray_latin"
+
+    session = _QueueSession(
+        [
+            _body(
+                [
+                    {"lang": "en", "text": english},
+                    {"lang": "th", "text": bad},
+                    {"lang": "ja", "text": japanese},
+                ],
+                candidates_tokens=72,
+            ),
+            _body([{"lang": "th", "text": clean}], candidates_tokens=20),
+        ]
+    )
+    results = _client(session).translate(_request(source, ["en", "th", "ja"]))
+    assert [(item.lang, item.text) for item in results] == [
+        ("en", english),
+        ("th", clean),
+        ("ja", japanese),
+    ]
+    assert len(session.calls) == 2
+    assert _targets(session.calls[1]) == ["th"]
+    assert RETRY_INSTRUCTION in _system(session.calls[1])
+    assert "check=stray_latin" in caplog.text
+    assert bad not in caplog.text
+    assert clean not in caplog.text
+
+
+def test_a_second_stray_latin_translation_is_kept(caplog):
+    caplog.set_level(logging.INFO)
+    source = "お疲れさまです、また明日"
+    first = "ทำงาน and วันนี้ พรเจอกันใหม่ครับ"
+    second = "and เจอกันพรุ่งนี้ครับ"
+    assert inspect_translation(source, first, "th").check == "stray_latin"
+    assert inspect_translation(source, second, "th").check == "stray_latin"
+    session = _QueueSession(
+        [
+            _body([{"lang": "th", "text": first}], candidates_tokens=72),
+            _body([{"lang": "th", "text": second}], candidates_tokens=40),
+            _body([{"lang": "th", "text": "ไม่ควรเรียกครั้งที่สาม"}], candidates_tokens=12),
+        ]
+    )
+    results = _client(session).translate(_request(source, ["th"]))
+    assert [item.text for item in results] == [second]
+    assert len(session.calls) == 2
+    assert "check=stray_latin" in caplog.text
+    assert first not in caplog.text
+    assert second not in caplog.text
+
+
 def test_jouyou_kanji_outside_the_bmp_is_allowed():
     scold = "\U00020b9f"
     assert ord(scold) == 0x20B9F
