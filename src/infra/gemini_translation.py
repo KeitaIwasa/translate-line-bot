@@ -190,24 +190,35 @@ class GeminiTranslationAdapter(TranslationPort):
             # 品質の落ちはここだけで1回やり直す。例外にすると外側の再試行と重なる。
             retry_targets = rejected or targets
             multiplier = 2 if first.failure == "max_tokens" else 1
-            second = self._generate(
-                source,
-                context,
-                retry_targets,
-                source_text=source_text,
-                strict=True,
-                token_multiplier=multiplier,
-            )
-            accepted_retry, rejected_retry = self._split_results(
-                source_text,
-                second,
-                source_language=request.source_language,
-            )
-            self._log_ascii_escapes(second, confirmed=bool(second.failure or rejected_retry))
-            retry_codes = {lang.lower() for lang in retry_targets}
-            accepted = [
-                item for item in accepted if item.lang.lower() not in retry_codes
-            ] + accepted_retry
+            try:
+                second = self._generate(
+                    source,
+                    context,
+                    retry_targets,
+                    source_text=source_text,
+                    strict=True,
+                    token_multiplier=multiplier,
+                )
+            except requests.RequestException as exc:
+                # 通った言語があるのに再試行の通信失敗で全部捨てると、外側が最初からやり直す。
+                if not accepted:
+                    raise
+                _log_quality_retry_kept(
+                    accepted=len(accepted),
+                    retry_targets=len(retry_targets),
+                    exc=exc,
+                )
+            else:
+                accepted_retry, rejected_retry = self._split_results(
+                    source_text,
+                    second,
+                    source_language=request.source_language,
+                )
+                self._log_ascii_escapes(second, confirmed=bool(second.failure or rejected_retry))
+                retry_codes = {lang.lower() for lang in retry_targets}
+                accepted = [
+                    item for item in accepted if item.lang.lower() not in retry_codes
+                ] + accepted_retry
         ordered = self._in_target_order(targets, accepted)
         logger.info(
             "Gemini translations parsed | model=%s count=%s langs=%s",
@@ -432,7 +443,7 @@ class GeminiTranslationAdapter(TranslationPort):
         escapes = count_non_ascii_letter_escapes(part_text)
         escaped_compact = is_escaped_compact_json(part_text)
         failure = ""
-        if token_count_is_inflated(candidates_tokens, visible_chars):
+        if token_count_is_inflated(candidates_tokens, visible_chars, max(len(results), 1)):
             # 見えている訳に対して候補トークンが多すぎる応答は、言語を分けずやり直す。
             failure = "token_inflation"
             self._log_rejection(
@@ -615,6 +626,21 @@ def _log_gemini_call(
         thoughts,
         visible,
         escaped,
+    )
+
+
+def _log_quality_retry_kept(*, accepted: int, retry_targets: int, exc: BaseException) -> None:
+    """通った訳を残して品質の再試行だけ諦める。本文も例外メッセージも出さない。"""
+
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, bool) or not isinstance(status, int):
+        status = 0
+    logger.info(
+        "Translation quality retry failed | accepted=%s retry_targets=%s error=%s status=%s",
+        accepted,
+        retry_targets,
+        type(exc).__name__,
+        status,
     )
 
 

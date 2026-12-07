@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timezone
 
 import pytest
+import requests
 
 from src.domain.models import TranslationRequest
 from src.domain.services.japanese_common_kanji import is_common_japanese_kanji
@@ -540,12 +541,83 @@ def test_short_cross_script_copy_is_untranslated_and_latin_names_stay():
 
 
 def test_token_inflation_ratio_matches_prod_shapes():
-    assert token_count_is_inflated(612, 100)
-    assert token_count_is_inflated(223, 35)
-    assert not token_count_is_inflated(213, 179)
-    assert not token_count_is_inflated(321, 92)
-    assert not token_count_is_inflated(18, 5)
-    assert not token_count_is_inflated(0, 100)
+    assert token_count_is_inflated(612, 100, 1)
+    assert token_count_is_inflated(612, 100, 2)
+    assert token_count_is_inflated(223, 35, 1)
+    assert token_count_is_inflated(223, 35, 2)
+    assert not token_count_is_inflated(213, 179, 2)
+    assert not token_count_is_inflated(321, 92, 3)
+    assert not token_count_is_inflated(18, 5, 1)
+    assert not token_count_is_inflated(0, 100, 5)
+    # JSON の枠だけで約80トークンになる、5言語の短い語は落とさない。
+    short = ["はい", "是", "हो", "ใช่", "Yes"]
+    assert sum(len(word) for word in short) == 11
+    assert not token_count_is_inflated(80, 11, 5)
+
+
+def test_five_short_translations_are_not_token_inflation():
+    words = [
+        {"lang": "ja", "text": "はい"},
+        {"lang": "zh", "text": "是"},
+        {"lang": "ne", "text": "हो"},
+        {"lang": "th", "text": "ใช่"},
+        {"lang": "en", "text": "Yes"},
+    ]
+    assert sum(len(item["text"]) for item in words) == 11
+    session = _QueueSession([_body(words, candidates_tokens=80)])
+    results = _client(session).translate(
+        _request("ok", ["ja", "zh", "ne", "th", "en"])
+    )
+    assert [item.lang for item in results] == ["ja", "zh", "ne", "th", "en"]
+    assert len(session.calls) == 1
+
+
+def test_quality_retry_transport_error_keeps_accepted_translations(caplog):
+    caplog.set_level(logging.INFO)
+    source = "malai thaha chaina"
+    kept = "私にはわかりません"
+    loop = "あも" * 20
+    session = _QueueSession(
+        [
+            _body(
+                [
+                    {"lang": "ja", "text": kept},
+                    {"lang": "ne", "text": loop},
+                ]
+            )
+        ]
+    )
+    session.post = _fail_after(session, requests.Timeout("timed out"))
+
+    results = _client(session).translate(_request(source, ["ja", "ne"]))
+
+    assert [(item.lang, item.text) for item in results] == [("ja", kept)]
+    assert len(session.calls) == 2
+    assert "accepted=1" in caplog.text
+    assert "retry_targets=1" in caplog.text
+    assert "error=Timeout" in caplog.text
+    assert source not in caplog.text
+    assert kept not in caplog.text
+    assert loop not in caplog.text
+
+
+def test_quality_retry_transport_error_raises_when_nothing_was_accepted():
+    session = _QueueSession([_body([], finish="MAX_TOKENS", raw_text="{")])
+    session.post = _fail_after(session, requests.ConnectionError("reset"))
+
+    with pytest.raises(requests.ConnectionError):
+        _client(session).translate(_request("ma bholi aaunchu hai", ["ja"]))
+    assert len(session.calls) == 2
+
+
+def _fail_after(session, error):
+    def post(url, params=None, json=None, timeout=None):
+        session.calls.append({"url": url, "params": params, "json": json, "timeout": timeout})
+        if len(session.calls) > 1:
+            raise error
+        return _Response(session._bodies.pop(0))
+
+    return post
 
 
 def test_unicode_escapes_count_non_ascii_letters_only():

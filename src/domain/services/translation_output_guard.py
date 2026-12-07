@@ -44,8 +44,10 @@ SOURCE_QUOTE_MAX = 16
 UNTRANSLATED_QUOTE_RATIO = 0.8
 
 # 候補トークン（思考は含めない）が、見えている訳の文字数に対して多すぎるときの床と倍率。
-# 612/100 と 223/35 は超え、213/179、321/92、18/5 は超えない。
+# 床は JSON の枠を含む。対象言語ごとに足す。
+# 612/100 と 223/35（1言語でも2言語でも）は超え、5言語の短い語が約80トークンのときは超えない。
 TOKEN_INFLATION_FLOOR = 64
+TOKEN_INFLATION_PER_TARGET = 16
 TOKEN_INFLATION_PER_CHAR = 4
 
 _UNICODE_ESCAPE_RE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
@@ -534,12 +536,21 @@ def _quoted_output_is_untranslated(quoted_other: int, other_non_latin: int) -> b
     return quoted_other / non_latin >= UNTRANSLATED_QUOTE_RATIO
 
 
-def token_count_is_inflated(candidates_tokens: int, visible_chars: int) -> bool:
-    """候補トークンが見えている訳に対して多すぎれば True。思考トークンは数に入れない。"""
+def token_count_is_inflated(
+    candidates_tokens: int,
+    visible_chars: int,
+    target_count: int = 1,
+) -> bool:
+    """候補トークンが見えている訳に対して多すぎれば True。思考トークンは数に入れない。
+
+    候補トークンには JSON のキーや言語コードも入る。床は対象言語の数だけ広げる。
+    """
 
     if candidates_tokens <= 0:
         return False
-    limit = max(TOKEN_INFLATION_FLOOR, TOKEN_INFLATION_PER_CHAR * max(visible_chars, 0))
+    targets = max(1, target_count)
+    floor = TOKEN_INFLATION_FLOOR + TOKEN_INFLATION_PER_TARGET * targets
+    limit = max(floor, TOKEN_INFLATION_PER_CHAR * max(visible_chars, 0))
     return candidates_tokens > limit
 
 
