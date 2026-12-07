@@ -53,6 +53,86 @@ def _run(script: str) -> str:
     return completed.stdout
 
 
+def test_dispatcher_is_built_at_import_when_settings_exist():
+    """設定があるときは初期化フェーズ（import）で翻訳経路が組んである。"""
+
+    script = """
+    import sys
+    import types
+
+    class _Pool:
+        def __init__(self, *args, **kwargs):
+            self.min_size = kwargs.get("min_size", 1)
+            self.max_size = kwargs.get("max_size", 4)
+
+    pool_mod = types.ModuleType("psycopg_pool")
+    pool_mod.ConnectionPool = _Pool
+    sys.modules["psycopg_pool"] = pool_mod
+
+    import langdetect.detector_factory as profiles
+    import src.lambda_handler as handler
+
+    if handler._dispatcher is None:
+        raise SystemExit("dispatcher was not built at import")
+    if "src.app.bootstrap" not in sys.modules:
+        raise SystemExit("translation stack was not imported")
+    if profiles._factory is None or not profiles._factory.langlist:
+        raise SystemExit("language profiles were not loaded at import")
+    loaded = [name for name in %r if name in sys.modules]
+    if loaded:
+        raise SystemExit("optional modules loaded at import: " + ",".join(loaded))
+    print("eager-ok")
+    """ % (_OPTIONAL,)
+    assert "eager-ok" in _run(script)
+
+
+def test_dispatcher_defers_until_settings_exist():
+    script = """
+    import os
+    import sys
+    import types
+
+    for key in (
+        "LINE_CHANNEL_SECRET",
+        "LINE_CHANNEL_ACCESS_TOKEN",
+        "GEMINI_API_KEY",
+        "NEON_DATABASE_URL",
+    ):
+        os.environ.pop(key, None)
+
+    import src.lambda_handler as handler
+
+    if handler._dispatcher is not None:
+        raise SystemExit("dispatcher built without settings")
+    if "src.app.bootstrap" in sys.modules:
+        raise SystemExit("translation stack imported without settings")
+
+    class _Pool:
+        def __init__(self, *args, **kwargs):
+            self.min_size = kwargs.get("min_size", 1)
+            self.max_size = kwargs.get("max_size", 4)
+
+    pool_mod = types.ModuleType("psycopg_pool")
+    pool_mod.ConnectionPool = _Pool
+    sys.modules["psycopg_pool"] = pool_mod
+    os.environ.update(
+        {
+            "LINE_CHANNEL_SECRET": "test-secret",
+            "LINE_CHANNEL_ACCESS_TOKEN": "test-token",
+            "GEMINI_API_KEY": "test-gemini",
+            "NEON_DATABASE_URL": "postgresql://u:p@127.0.0.1:1/db",
+        }
+    )
+    built = handler.get_dispatcher()
+    if built is None or handler._dispatcher is None:
+        raise SystemExit("dispatcher was not built after settings appeared")
+    if "src.infra.jev_api" in sys.modules:
+        raise SystemExit("jev loaded on deferred translation boot")
+    print("deferred-ok")
+    """
+    assert "deferred-ok" in _run(script)
+
+
 def test_translation_path_does_not_import_optional_modules():
     script = """
     import sys

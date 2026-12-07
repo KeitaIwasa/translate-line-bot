@@ -25,40 +25,47 @@ _dispatcher = None
 _boot_lock = threading.Lock()
 
 
-def _kickoff_runtime() -> None:
-    """Neon の接続を、アプリ本体の import より先に開き始める。"""
+def _boot_translation_stack() -> None:
+    """設定が読めるとき、翻訳経路をこの場で組む。
 
-    try:
-        settings = get_settings()
-    except Exception:
-        logger.debug("Skipping runtime kickoff until settings are available", exc_info=True)
-        return
-    from .infra.neon_client import prepare_client
-
-    prepare_client(settings.neon_database_url)
-
-
-def get_dispatcher():
-    """最初のリクエストで翻訳経路だけを組み立てる。重い任意モジュールはここでも読まない。"""
+    Lambda の初期化はメモリ設定に関係なくフル vCPU で、invoke 中は 512MB 分しかない。
+    組み立てを初期化に置き、Neon の接続はその直前に裏で始める。
+    設定が無いテストやローカル import では何もせず、get_dispatcher が後で組む。
+    """
 
     global _dispatcher
     if _dispatcher is not None:
-        return _dispatcher
-    with _boot_lock:
-        if _dispatcher is None:
-            _kickoff_runtime()
-            from .app.bootstrap import build_dispatcher
-            from .infra.runtime_warmup import prepare_language_profiles
+        return
+    try:
+        settings = get_settings()
+    except Exception:
+        logger.debug("Deferring dispatcher until settings are available", exc_info=True)
+        return
+    from .infra.neon_client import prepare_client
 
-            _dispatcher = build_dispatcher()
-            # プロファイルの JSON は GIL を取る。接続の待ち時間のあいだに読む。
-            prepare_language_profiles()
-        return _dispatcher
+    # 接続を先に開く。続く import とプロファイル読み込みのあいだに TCP を進める。
+    prepare_client(settings.neon_database_url)
+    from .app.bootstrap import build_dispatcher
+    from .infra.runtime_warmup import ensure_language_profiles
+
+    _dispatcher = build_dispatcher()
+    ensure_language_profiles()
+
+
+def get_dispatcher():
+    """翻訳経路。設定があれば import 時に組んである。無ければここで組む。"""
+
+    if _dispatcher is None:
+        with _boot_lock:
+            if _dispatcher is None:
+                _boot_translation_stack()
+    if _dispatcher is None:
+        get_settings()
+        raise RuntimeError("Dispatcher was not built")
+    return _dispatcher
 
 
 def lambda_handler(event, _context):
-    # 署名確認より前に接続を始める。不正な署名でも、正しいリクエストの起動と同じ準備になる。
-    _kickoff_runtime()
     settings = get_settings()
     headers = event.get("headers") or {}
     signature = headers.get("X-Line-Signature") or headers.get("x-line-signature")
@@ -106,6 +113,5 @@ def _extract_body(event) -> str:
     return body
 
 
-# コンテナ起動（モジュール import）のあいだに接続を開き始める。
-# 環境変数がまだ無いテストやローカル import では、最初のリクエストまで遅らせる。
-_kickoff_runtime()
+# 設定がある本番・STG では初期化フェーズで組む。無いときは get_dispatcher まで遅らせる。
+_boot_translation_stack()
