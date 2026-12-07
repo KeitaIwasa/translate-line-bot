@@ -70,6 +70,8 @@ class TranslationRequest:
     timestamp: datetime
     candidate_languages: Sequence[str]
     context_messages: Sequence["ContextMessage"]
+    # 原文の言語。全文一致を共有表記の言語で残すときに使う。不明なら空。
+    source_language: str = ""
 
 
 @dataclass(frozen=True)
