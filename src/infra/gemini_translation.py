@@ -15,6 +15,7 @@ from src.domain.services.translation_output_guard import (
     OutputVerdict,
     count_non_ascii_letter_escapes,
     inspect_translation,
+    is_escaped_compact_json,
     token_count_is_inflated,
 )
 from src.infra.gemini_errors import GeminiRateLimitError
@@ -126,8 +127,10 @@ class _ParsedGeneration:
     failure: str
     output_len: int
     candidates_tokens: int = 0
+    thoughts_tokens: int = 0
     visible_chars: int = 0
     ascii_escapes: int = 0
+    escaped_compact: bool = False
 
 
 @dataclass(frozen=True)
@@ -248,7 +251,11 @@ class GeminiTranslationAdapter(TranslationPort):
             "generationConfig": build_generation_config(
                 self._model,
                 UI_BATCH_SCHEMA,
-                max_output_tokens=output_token_budget(sum(len(text) for text in originals), 1),
+                max_output_tokens=output_token_budget(
+                    sum(len(text) for text in originals),
+                    1,
+                    target_languages=[target_language],
+                ),
             ),
         }
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
@@ -296,7 +303,12 @@ class GeminiTranslationAdapter(TranslationPort):
         strict: bool,
         token_multiplier: int,
     ) -> _ParsedGeneration:
-        budget = output_token_budget(len(source_text), len(target_languages), multiplier=token_multiplier)
+        budget = output_token_budget(
+            len(source_text),
+            len(target_languages),
+            multiplier=token_multiplier,
+            target_languages=target_languages,
+        )
         payload = self._build_payload(
             source_message,
             context_messages,
@@ -313,6 +325,7 @@ class GeminiTranslationAdapter(TranslationPort):
             budget,
         )
         started = time.perf_counter()
+        body: dict = {}
         try:
             response = post_gemini(
                 self._session,
@@ -322,16 +335,28 @@ class GeminiTranslationAdapter(TranslationPort):
                 payload=payload,
                 timeout=self._timeout,
             )
-        finally:
-            logger.info(
-                "Gemini call | model=%s elapsed_ms=%.2f targets=%s max_output_tokens=%s strict=%s",
-                self._model,
-                (time.perf_counter() - started) * 1000,
-                len(target_languages),
-                budget,
-                strict,
+            parsed_body = response.json()
+            if isinstance(parsed_body, dict):
+                body = parsed_body
+        except Exception:
+            _log_gemini_call(
+                model=self._model,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+                targets=len(target_languages),
+                budget=budget,
+                strict=strict,
             )
-        return self._parse_generation(response.json(), target_languages, source_text)
+            raise
+        generation = self._parse_generation(body, target_languages, source_text)
+        _log_gemini_call(
+            model=self._model,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            targets=len(target_languages),
+            budget=budget,
+            strict=strict,
+            generation=generation,
+        )
+        return generation
 
     def _parse_generation(
         self,
@@ -351,7 +376,7 @@ class GeminiTranslationAdapter(TranslationPort):
                 output_len=0,
                 finish_reason=finish,
             )
-            return _ParsedGeneration(finish, [], failure, 0)
+            return _ParsedGeneration(finish, [], failure, 0, **_usage_fields(body, ""))
         if finish == "MAX_TOKENS":
             # 途中で切れた JSON は、一部が正しく見えても使わない。
             self._log_rejection(
@@ -361,7 +386,13 @@ class GeminiTranslationAdapter(TranslationPort):
                 output_len=len(part_text),
                 finish_reason=finish,
             )
-            return _ParsedGeneration(finish, [], "max_tokens", len(part_text))
+            return _ParsedGeneration(
+                finish,
+                [],
+                "max_tokens",
+                len(part_text),
+                **_usage_fields(body, part_text, len(part_text)),
+            )
         try:
             data = json.loads(part_text)
         except json.JSONDecodeError:
@@ -372,7 +403,13 @@ class GeminiTranslationAdapter(TranslationPort):
                 output_len=len(part_text),
                 finish_reason=finish,
             )
-            return _ParsedGeneration(finish, [], "unparseable", len(part_text))
+            return _ParsedGeneration(
+                finish,
+                [],
+                "unparseable",
+                len(part_text),
+                **_usage_fields(body, part_text, len(part_text)),
+            )
         translations = data.get("translations", []) if isinstance(data, dict) else []
         if not isinstance(translations, list):
             translations = []
@@ -391,7 +428,9 @@ class GeminiTranslationAdapter(TranslationPort):
         ]
         visible_chars = sum(len(item.text) for item in results)
         candidates_tokens = _candidates_token_count(body)
+        thoughts_tokens = _thoughts_token_count(body)
         escapes = count_non_ascii_letter_escapes(part_text)
+        escaped_compact = is_escaped_compact_json(part_text)
         failure = ""
         if token_count_is_inflated(candidates_tokens, visible_chars):
             # 見えている訳に対して候補トークンが多すぎる応答は、言語を分けずやり直す。
@@ -411,8 +450,10 @@ class GeminiTranslationAdapter(TranslationPort):
             failure,
             len(part_text),
             candidates_tokens,
+            thoughts_tokens,
             visible_chars,
             escapes,
+            escaped_compact,
         )
 
     def _split_results(
@@ -549,15 +590,61 @@ class GeminiTranslationAdapter(TranslationPort):
         return payload
 
 
-def _candidates_token_count(body: dict) -> int:
-    """usageMetadata.candidatesTokenCount だけを使う。思考トークンは足さない。"""
+def _log_gemini_call(
+    *,
+    model: str,
+    elapsed_ms: float,
+    targets: int,
+    budget: int,
+    strict: bool,
+    generation: _ParsedGeneration | None = None,
+) -> None:
+    # 件数だけ。本文も生の JSON も出さない。閾値の調整に使う。
+    candidates = generation.candidates_tokens if generation is not None else 0
+    thoughts = generation.thoughts_tokens if generation is not None else 0
+    visible = generation.visible_chars if generation is not None else 0
+    escaped = int(generation.escaped_compact) if generation is not None else 0
+    logger.info(
+        "Gemini call | model=%s elapsed_ms=%.2f targets=%s max_output_tokens=%s strict=%s candidates_tokens=%s thoughts_tokens=%s visible_chars=%s escaped_compact=%s",
+        model,
+        elapsed_ms,
+        targets,
+        budget,
+        strict,
+        candidates,
+        thoughts,
+        visible,
+        escaped,
+    )
 
+
+def _usage_fields(body: dict, part_text: str, visible_chars: int = 0) -> dict:
+    return {
+        "candidates_tokens": _candidates_token_count(body),
+        "thoughts_tokens": _thoughts_token_count(body),
+        "visible_chars": visible_chars,
+        "ascii_escapes": count_non_ascii_letter_escapes(part_text),
+        "escaped_compact": is_escaped_compact_json(part_text),
+    }
+
+
+def _candidates_token_count(body: dict) -> int:
+    """usageMetadata.candidatesTokenCount。思考トークンは足さない。"""
+
+    return _usage_count(body, "candidatesTokenCount")
+
+
+def _thoughts_token_count(body: dict) -> int:
+    return _usage_count(body, "thoughtsTokenCount")
+
+
+def _usage_count(body: dict, key: str) -> int:
     if not isinstance(body, dict):
         return 0
     usage = body.get("usageMetadata")
     if not isinstance(usage, dict):
         return 0
-    raw = usage.get("candidatesTokenCount")
+    raw = usage.get(key)
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         return 0
     return raw

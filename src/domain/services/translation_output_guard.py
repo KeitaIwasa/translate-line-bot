@@ -296,9 +296,10 @@ def _is_verbatim_copy(
 ) -> bool:
     if _is_proper_noun_only(translated):
         return False
-    original = _fold_letters(source)
-    copy = _fold_letters(translated)
-    if len(original) < VERBATIM_MIN_LETTERS or original != copy:
+    # URL・メール・メンションだけの一致は、訳さずに写した文ではない。
+    original = _fold_letters(_strip_unscored(source))
+    copy = _fold_letters(_strip_unscored(translated))
+    if not original or len(original) < VERBATIM_MIN_LETTERS or original != copy:
         return False
     resolved = source_language.strip()
     if not resolved and _in_shared_orthography(target_language):
@@ -540,6 +541,15 @@ def token_count_is_inflated(candidates_tokens: int, visible_chars: int) -> bool:
         return False
     limit = max(TOKEN_INFLATION_FLOOR, TOKEN_INFLATION_PER_CHAR * max(visible_chars, 0))
     return candidates_tokens > limit
+
+
+def is_escaped_compact_json(raw_json: str) -> bool:
+    """1行の JSON が、非 ASCII の文字を \\uXXXX で書いているなら True。"""
+
+    text = raw_json or ""
+    if not text or "\n" in text:
+        return False
+    return count_non_ascii_letter_escapes(text) > 0
 
 
 def count_non_ascii_letter_escapes(raw_json: str) -> int:

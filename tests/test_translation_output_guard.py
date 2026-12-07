@@ -16,6 +16,9 @@ from src.domain.services.translation_output_guard import (
 from src.infra.gemini_generation_config import (
     OUTPUT_TOKEN_CEILING,
     OUTPUT_TOKEN_FLOOR,
+    OUTPUT_TOKENS_PER_HEAVY_SCRIPT_CHAR,
+    OUTPUT_TOKENS_PER_SOURCE_CHAR,
+    OUTPUT_TOKENS_PER_TARGET,
     output_token_budget,
 )
 from src.infra.gemini_translation import GeminiTranslationAdapter, RETRY_INSTRUCTION
@@ -120,6 +123,20 @@ def test_output_token_budget_scales_with_source_and_targets_then_caps():
     assert many <= OUTPUT_TOKEN_CEILING
     assert huge == OUTPUT_TOKEN_CEILING
     assert output_token_budget(18, 2, multiplier=2) == OUTPUT_TOKEN_FLOOR * 2
+
+
+def test_heavy_script_targets_fit_in_the_first_attempt():
+    # 174字の日本語を en+th へ訳す再試行は 2600 で通った。最初の予算はそれより大きくする。
+    seen = output_token_budget(174, 2, target_languages=["en", "th"])
+    assert seen == (174 * OUTPUT_TOKENS_PER_HEAVY_SCRIPT_CHAR + OUTPUT_TOKENS_PER_TARGET) * 2
+    assert seen > 2600
+    two = output_token_budget(200, 2, target_languages=["en", "th-TH"])
+    three = output_token_budget(200, 3, target_languages=["en", "my", "ne"])
+    assert 2600 < two < three <= OUTPUT_TOKEN_CEILING
+    plain = output_token_budget(200, 2, target_languages=["en", "ja"])
+    assert plain == (200 * OUTPUT_TOKENS_PER_SOURCE_CHAR + OUTPUT_TOKENS_PER_TARGET) * 2
+    assert plain < two
+    assert output_token_budget(18, 2, target_languages=["ja", "ne"]) == OUTPUT_TOKEN_FLOOR
 
 
 def test_romanized_nepali_retries_the_bad_target_once():
@@ -445,6 +462,71 @@ def test_shared_orthography_copies_stay_and_untranslated_copies_do_not():
     # 原文言語が曖昧な混在文は、共有組へ写しただけのものとして落とす。
     mixed = "Hello everyone. Saya suka membaca buku."
     assert inspect_translation(mixed, mixed, "ms").check == "verbatim_copy"
+
+
+def test_url_email_and_mention_copies_are_not_verbatim(caplog):
+    caplog.set_level(logging.INFO)
+    url = "https://example.com/test"
+    for language in ("en", "th", "ja"):
+        assert inspect_translation(url, url, language).ok
+    assert inspect_translation("user@example.com", "user@example.com", "th").ok
+    assert inspect_translation("@Christopher", "@Christopher", "ja").ok
+    prose = "Please read the notes at https://example.com/test today please"
+    assert inspect_translation(prose, prose, "ja").check == "verbatim_copy"
+
+    session = _QueueSession(
+        [
+            _body(
+                [
+                    {"lang": "en", "text": url},
+                    {"lang": "th", "text": url},
+                    {"lang": "ja", "text": url},
+                ]
+            )
+        ]
+    )
+    results = _client(session).translate(_request(url, ["en", "th", "ja"]))
+    assert [item.lang for item in results] == ["en", "th", "ja"]
+    assert len(session.calls) == 1
+    assert "verbatim_copy" not in caplog.text
+    assert url not in caplog.text
+
+
+def test_gemini_call_logs_usage_counts_only(caplog):
+    caplog.set_level(logging.INFO)
+    text = "สวัสดี"
+    escaped = _QueueSession(
+        [
+            _body(
+                [{"lang": "th", "text": text}],
+                candidates_tokens=40,
+                thoughts_tokens=7,
+                ensure_ascii=True,
+            )
+        ]
+    )
+    assert [item.text for item in _client(escaped).translate(_request("hello", ["th"]))] == [text]
+    assert "candidates_tokens=40" in caplog.text
+    assert "thoughts_tokens=7" in caplog.text
+    assert f"visible_chars={len(text)}" in caplog.text
+    assert "escaped_compact=1" in caplog.text
+    assert text not in caplog.text
+    assert r"\u0e2a" not in caplog.text
+
+    caplog.clear()
+    plain = _QueueSession(
+        [
+            _body(
+                [{"lang": "th", "text": text}],
+                candidates_tokens=40,
+                thoughts_tokens=7,
+            )
+        ]
+    )
+    _client(plain).translate(_request("hello", ["th"]))
+    assert "escaped_compact=0" in caplog.text
+    assert "candidates_tokens=40" in caplog.text
+    assert text not in caplog.text
 
 
 def test_short_cross_script_copy_is_untranslated_and_latin_names_stay():
