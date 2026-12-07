@@ -49,6 +49,9 @@ UNTRANSLATED_QUOTE_RATIO = 0.8
 TOKEN_INFLATION_FLOOR = 64
 TOKEN_INFLATION_PER_TARGET = 16
 TOKEN_INFLATION_PER_CHAR = 4
+# 1行 JSON が非 ASCII を \\uXXXX で書くとき、短い名前の1、2字ではやり直さない。
+# 語として並ぶ数（STG の短い応答は見えている文字が16以上）からやり直す。
+ESCAPED_COMPACT_MIN_ESCAPES = 8
 
 _UNICODE_ESCAPE_RE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
 
@@ -552,6 +555,16 @@ def token_count_is_inflated(
     floor = TOKEN_INFLATION_FLOOR + TOKEN_INFLATION_PER_TARGET * targets
     limit = max(floor, TOKEN_INFLATION_PER_CHAR * max(visible_chars, 0))
     return candidates_tokens > limit
+
+
+def escaped_compact_needs_retry(escaped_compact: bool, escapes: int) -> bool:
+    """エスケープ付きの1行 JSON を、それだけで1回やり直すなら True。
+
+    \\uXXXX は見えている文字数に入らないトークンを食うので、倍率の検査が甘くなる。
+    STG ではこの形の応答がどれも崩れていた。数が少ないときは名前のエスケープとして残す。
+    """
+
+    return escaped_compact and escapes >= ESCAPED_COMPACT_MIN_ESCAPES
 
 
 def is_escaped_compact_json(raw_json: str) -> bool:

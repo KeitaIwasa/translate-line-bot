@@ -10,7 +10,9 @@ import requests
 from src.domain.models import TranslationRequest
 from src.domain.services.japanese_common_kanji import is_common_japanese_kanji
 from src.domain.services.translation_output_guard import (
+    ESCAPED_COMPACT_MIN_ESCAPES,
     count_non_ascii_letter_escapes,
+    escaped_compact_needs_retry,
     inspect_translation,
     token_count_is_inflated,
 )
@@ -719,8 +721,8 @@ def test_normal_token_ratios_do_not_retry():
 
 def test_escaped_json_alone_is_logged_and_a_lao_mark_still_fails(caplog):
     caplog.set_level(logging.INFO)
-    # (d) Hello に対する、文字としては日本語の無意味な列。エスケープだけでは落とさない。
-    nonsense = "ねこがやねでねている"
+    # 文字数が少ない \\uXXXX は名前のエスケープとして残し、やり直さない。
+    nonsense = "ねこがやね"
     kept = _QueueSession(
         [
             _body(
@@ -766,6 +768,125 @@ def test_short_japanese_copy_into_thai_is_retried():
     assert [item.text for item in results] == ["มันยากมากเลยนะ"]
     assert len(session.calls) == 2
     assert _targets(session.calls[1]) == ["th"]
+
+
+def test_escaped_compact_retries_the_whole_request_once(caplog):
+    caplog.set_level(logging.INFO)
+    # 174字の日本語から en+th。1711トークン / 682字は4倍未満で、倍率では拾えない。
+    thai = _script_fill("กขคงจฉชซญดตถทธนบปผฝพฟภมยรลวสหอ", 400)
+    sentence = "Please review the notes before the meeting tomorrow morning. "
+    english = (sentence * 6)[:282]
+    assert len(thai) + len(english) == 682
+    assert count_non_ascii_letter_escapes(json.dumps(thai, ensure_ascii=True)) >= ESCAPED_COMPACT_MIN_ESCAPES
+    assert not token_count_is_inflated(1711, 682, 2)
+    assert inspect_translation("あ" * 174, thai, "th").ok
+    assert inspect_translation("あ" * 174, english, "en").ok
+    plain_en = "The meeting is tomorrow at ten."
+    plain_th = "พรุ่งนี้ประชุมเวลาสิบโมง"
+    session = _QueueSession(
+        [
+            _body(
+                [
+                    {"lang": "en", "text": english},
+                    {"lang": "th", "text": thai},
+                ],
+                candidates_tokens=1711,
+                ensure_ascii=True,
+            ),
+            _body(
+                [
+                    {"lang": "en", "text": plain_en},
+                    {"lang": "th", "text": plain_th},
+                ],
+                candidates_tokens=40,
+            ),
+        ]
+    )
+
+    results = _client(session).translate(_request("あ" * 174, ["en", "th"]))
+
+    assert [(item.lang, item.text) for item in results] == [
+        ("en", plain_en),
+        ("th", plain_th),
+    ]
+    assert len(session.calls) == 2
+    assert _targets(session.calls[1]) == ["en", "th"]
+    assert RETRY_INSTRUCTION in _system(session.calls[1])
+    assert "candidates_tokens=1711" in caplog.text
+    assert "visible_chars=682" in caplog.text
+    assert "confirmed=1" in caplog.text
+    assert thai not in caplog.text
+    assert english not in caplog.text
+    assert r"\u0e1b" not in caplog.text
+
+    # 81トークン / 18字 / 3言語は、言語ごとの床を足すと倍率では落ちない。エスケープだけで1回。
+    caplog.clear()
+    short = [
+        {"lang": "ja", "text": "こんにちは"},
+        {"lang": "th", "text": "สวัสดี"},
+        {"lang": "en", "text": "Hello!!"},
+    ]
+    assert sum(len(item["text"]) for item in short) == 18
+    assert not token_count_is_inflated(81, 18, 3)
+    escaped_short = json.dumps([item["text"] for item in short], ensure_ascii=True)
+    assert count_non_ascii_letter_escapes(escaped_short) >= ESCAPED_COMPACT_MIN_ESCAPES
+    recovered = [
+        {"lang": "ja", "text": "こんにちは"},
+        {"lang": "th", "text": "สวัสดีครับ"},
+        {"lang": "en", "text": "Hello"},
+    ]
+    short_session = _QueueSession(
+        [
+            _body(short, candidates_tokens=81, ensure_ascii=True),
+            _body(recovered, candidates_tokens=20),
+        ]
+    )
+    results = _client(short_session).translate(_request("やあ", ["ja", "th", "en"]))
+    assert [item.text for item in results] == ["こんにちは", "สวัสดีครับ", "Hello"]
+    assert len(short_session.calls) == 2
+    assert _targets(short_session.calls[1]) == ["ja", "th", "en"]
+
+
+def test_a_second_escaped_response_is_kept_when_other_checks_pass(caplog):
+    caplog.set_level(logging.INFO)
+    first = "พรุ่งนี้ประชุมเวลาสิบโมงครับ"
+    second = "เอกสารใหม่อยู่บนโต๊ะครับ"
+    raw_first = json.dumps(first, ensure_ascii=True)
+    raw_second = json.dumps(second, ensure_ascii=True)
+    assert escaped_compact_needs_retry(True, count_non_ascii_letter_escapes(raw_first))
+    assert escaped_compact_needs_retry(True, count_non_ascii_letter_escapes(raw_second))
+    assert not escaped_compact_needs_retry(True, ESCAPED_COMPACT_MIN_ESCAPES - 1)
+    session = _QueueSession(
+        [
+            _body([{"lang": "th", "text": first}], candidates_tokens=30, ensure_ascii=True),
+            _body([{"lang": "th", "text": second}], candidates_tokens=30, ensure_ascii=True),
+            _body([{"lang": "th", "text": "ไม่ควรเรียกครั้งที่สาม"}], candidates_tokens=12),
+        ]
+    )
+
+    results = _client(session).translate(_request("資料は机の上です", ["th"]))
+
+    assert [item.text for item in results] == [second]
+    assert len(session.calls) == 2
+    assert first not in caplog.text
+    assert second not in caplog.text
+
+
+def test_escaped_retry_that_fails_the_guard_keeps_the_first_translation():
+    first = "พรุ่งนี้ประชุมเวลาสิบโมงครับ"
+    garbled = "สวัสดีກ"
+    assert inspect_translation("明日の会議です", garbled, "th").check == "foreign_script"
+    session = _QueueSession(
+        [
+            _body([{"lang": "th", "text": first}], candidates_tokens=30, ensure_ascii=True),
+            _body([{"lang": "th", "text": garbled}], candidates_tokens=30, ensure_ascii=True),
+        ]
+    )
+
+    results = _client(session).translate(_request("明日の会議です", ["th"]))
+
+    assert [item.text for item in results] == [first]
+    assert len(session.calls) == 2
 
 
 def test_jouyou_kanji_outside_the_bmp_is_allowed():

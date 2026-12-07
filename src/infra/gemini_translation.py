@@ -14,6 +14,7 @@ from src.domain.ports import TranslationPort
 from src.domain.services.translation_output_guard import (
     OutputVerdict,
     count_non_ascii_letter_escapes,
+    escaped_compact_needs_retry,
     inspect_translation,
     is_escaped_compact_json,
     token_count_is_inflated,
@@ -185,10 +186,16 @@ class GeminiTranslationAdapter(TranslationPort):
             first,
             source_language=request.source_language,
         )
-        self._log_ascii_escapes(first, confirmed=bool(first.failure or rejected))
-        if first.failure or rejected:
+        # \\uXXXX の1行 JSON は倍率だけでは拾えない。応答全体を1回だけやり直す。
+        escape_retry = escaped_compact_needs_retry(first.escaped_compact, first.ascii_escapes)
+        self._log_ascii_escapes(
+            first,
+            confirmed=bool(first.failure or rejected or escape_retry),
+        )
+        if first.failure or rejected or escape_retry:
             # 品質の落ちはここだけで1回やり直す。例外にすると外側の再試行と重なる。
-            retry_targets = rejected or targets
+            # エスケープは言語を分けず、要求した対象をすべてやり直す。
+            retry_targets = targets if first.failure or escape_retry else rejected
             multiplier = 2 if first.failure == "max_tokens" else 1
             try:
                 second = self._generate(
@@ -214,11 +221,21 @@ class GeminiTranslationAdapter(TranslationPort):
                     second,
                     source_language=request.source_language,
                 )
-                self._log_ascii_escapes(second, confirmed=bool(second.failure or rejected_retry))
-                retry_codes = {lang.lower() for lang in retry_targets}
-                accepted = [
-                    item for item in accepted if item.lang.lower() not in retry_codes
-                ] + accepted_retry
+                # 再試行がまたエスケープでも、ここではやり直さない。他の検査を通れば残す。
+                self._log_ascii_escapes(
+                    second,
+                    confirmed=bool(second.failure or rejected_retry),
+                )
+                if escape_retry and not first.failure:
+                    replaced = {item.lang.lower() for item in accepted_retry}
+                    accepted = [
+                        item for item in accepted if item.lang.lower() not in replaced
+                    ] + accepted_retry
+                else:
+                    retry_codes = {lang.lower() for lang in retry_targets}
+                    accepted = [
+                        item for item in accepted if item.lang.lower() not in retry_codes
+                    ] + accepted_retry
         ordered = self._in_target_order(targets, accepted)
         logger.info(
             "Gemini translations parsed | model=%s count=%s langs=%s",
@@ -527,7 +544,7 @@ class GeminiTranslationAdapter(TranslationPort):
 
     @staticmethod
     def _log_ascii_escapes(generation: _ParsedGeneration, *, confirmed: bool) -> None:
-        """\\uXXXX は弱い信号。単独では落とさず、他の落ちと重なったときだけ confirmed にする。"""
+        """\\uXXXX の件数だけを出す。confirmed は、この応答をきっかけにやり直したとき。"""
 
         if generation.ascii_escapes <= 0:
             return
