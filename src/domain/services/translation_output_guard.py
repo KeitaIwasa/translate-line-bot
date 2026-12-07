@@ -300,13 +300,17 @@ def _too_long(source: str, translated: str) -> bool:
 
 
 def _compact_letters(text: str) -> str:
-    """繰り返し検出用に、文字と結合記号だけを残す。"""
+    """繰り返し検出用に、文字・数字・改行を残す。
 
-    return "".join(
-        char
-        for char in text
-        if unicodedata.category(char).startswith(("L", "M"))
-    )
+    数字と改行を消すと、「部屋 101」から「部屋 106」の訳が Room の6連続になる。
+    番号が違う項目はループではない。同じ語だけの連続は数字が無いので、これまでどおり落とす。
+    """
+
+    kept = []
+    for char in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if char == "\n" or unicodedata.category(char).startswith(("L", "M", "N")):
+            kept.append(char)
+    return "".join(kept)
 
 
 def _repetition(compact: str, source_compact: str) -> OutputVerdict | None:
@@ -498,7 +502,8 @@ def _script_of(char: str) -> str | None:
 def _is_latin(code: int) -> bool:
     if 0x41 <= code <= 0x5A or 0x61 <= code <= 0x7A:
         return True
-    if 0xC0 <= code <= 0x24F:
+    # º ª µ は Latin-1 Supplement の U+00C0 より前にある。拡張 A/B は U+024F まで。
+    if 0xAA <= code <= 0x24F:
         return True
     if 0x1E00 <= code <= 0x1EFF:
         return True

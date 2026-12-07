@@ -402,6 +402,27 @@ def test_repetition_loop_and_extreme_length_are_separate_checks():
     assert length.check == "length"
 
 
+def test_numbered_list_is_not_a_repetition_and_a_bare_loop_still_is():
+    source = "\n".join(f"部屋 {number}" for number in range(101, 107))
+    translated = "\n".join(f"Room {number}" for number in range(101, 107))
+    assert inspect_translation(source, translated, "en").ok
+    assert inspect_translation(
+        "、".join(f"部屋 {number}" for number in range(101, 107)),
+        ", ".join(f"Room {number}" for number in range(101, 107)),
+        "en",
+    ).ok
+    assert inspect_translation("hello", "Room" * 8, "en").check == "repetition"
+    assert inspect_translation("hello", "\n".join(["Room"] * 8), "en").check == "repetition"
+
+
+def test_ordinal_indicators_are_latin():
+    assert inspect_translation("I live on the second floor.", "Vivo en el 2º piso.", "es").ok
+    assert inspect_translation("I live on the first floor.", "Vivo en la 1ª planta.", "es").ok
+    assert inspect_translation("The width is 10µm.", "La anchura es de 10µm.", "es").ok
+    assert inspect_translation("This is Sao Paulo.", "Esto es São Paulo.", "es").ok
+    assert inspect_translation("hello", "Vivo en el 2º pisoΚ", "es").check == "foreign_script"
+
+
 def test_source_that_already_repeats_does_not_make_the_translation_fail():
     source = "あも" * 20
     # 原文と同じループに、訳としての語が付いても繰り返しでは落とさない。
