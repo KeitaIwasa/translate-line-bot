@@ -169,7 +169,11 @@ class GeminiTranslationAdapter(TranslationPort):
             strict=False,
             token_multiplier=1,
         )
-        accepted, rejected = self._split_results(source_text, first)
+        accepted, rejected = self._split_results(
+            source_text,
+            first,
+            source_language=request.source_language,
+        )
         if first.failure or rejected:
             # 品質の落ちはここだけで1回やり直す。例外にすると外側の再試行と重なる。
             retry_targets = rejected or targets
@@ -182,7 +186,11 @@ class GeminiTranslationAdapter(TranslationPort):
                 strict=True,
                 token_multiplier=multiplier,
             )
-            accepted_retry, _rejected_retry = self._split_results(source_text, second)
+            accepted_retry, _rejected_retry = self._split_results(
+                source_text,
+                second,
+                source_language=request.source_language,
+            )
             retry_codes = {lang.lower() for lang in retry_targets}
             accepted = [
                 item for item in accepted if item.lang.lower() not in retry_codes
@@ -377,6 +385,7 @@ class GeminiTranslationAdapter(TranslationPort):
         self,
         source_text: str,
         generation: _ParsedGeneration,
+        source_language: str = "",
     ) -> tuple[list[TranslationResult], list[str]]:
         """通った訳と、落とす言語コードを分ける。生成全体の失敗は全言語を落とす。"""
 
@@ -385,7 +394,12 @@ class GeminiTranslationAdapter(TranslationPort):
         accepted: list[TranslationResult] = []
         rejected: list[str] = []
         for item in generation.results:
-            verdict = inspect_translation(source_text, item.text, item.lang)
+            verdict = inspect_translation(
+                source_text,
+                item.text,
+                item.lang,
+                source_language=source_language,
+            )
             if verdict.ok and item.text.strip():
                 accepted.append(item)
                 continue

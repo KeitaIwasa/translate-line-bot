@@ -2,6 +2,7 @@
 
 言語ごとの期待する文字体系は表で持つ。表に無い言語コードは通す。
 繰り返しと異常な長さだけは、言語に関係なく落とす。
+全文一致は、表記を共有する言語の組だけ残し、それ以外は写しとして落とす。
 """
 
 from __future__ import annotations
@@ -31,7 +32,10 @@ LATIN_NAME_MAX_LETTERS = 20
 
 # 原文と訳の文字がこの長さ以上で一致したら、訳さずに写したとみなす。
 # 大文字の名前（Christopher Johnson など）は訳さずに残すので、ここから外す。
+# 表記を共有する言語の組は、一致しても写しにしない（下の表）。
 VERBATIM_MIN_LETTERS = 12
+# 原文言語が渡されないとき、言語判定の先頭がこれ未満なら写しのまま落とす。
+SOURCE_LANGUAGE_MIN_PROBABILITY = 0.9
 NAME_MAX_WORDS = 4
 # 原文にある別文字体系は、引用や名前の短い分だけ許す。文ごとの写しは許さない。
 SOURCE_QUOTE_MAX = 16
@@ -166,6 +170,17 @@ _LANGUAGE_ALIASES = {
     "nn": "no",
 }
 
+# 同じ綴りが両方の言語で普通にあり得る組。一致した訳は写しにしない。
+# 別の文字体系への写しは文字体系の検査が落とす。この表は同じ文字の言語向け。
+# 英語の文を fr / de / ja へそのまま返したものは、この表に入らないので落とす。
+_SHARED_ORTHOGRAPHY_GROUPS = (
+    frozenset({"id", "ms"}),
+    frozenset({"nb", "nn", "no", "da"}),
+    frozenset({"sr", "hr", "bs"}),
+    frozenset({"hi", "mr", "ne"}),
+    frozenset({"zh", "zh-cn", "zh-tw", "yue"}),
+)
+
 
 def language_script(language: str) -> LanguageScript | None:
     """言語コードの文字体系。未登録なら None（文字体系では落とさない）。"""
@@ -183,8 +198,18 @@ def language_script(language: str) -> LanguageScript | None:
     return _LANGUAGE_SCRIPTS.get(primary)
 
 
-def inspect_translation(source: str, translated: str, language: str) -> OutputVerdict:
-    """訳を投稿してよければ空の判定、ダメなら理由を返す。本文は返さない。"""
+def inspect_translation(
+    source: str,
+    translated: str,
+    language: str,
+    *,
+    source_language: str = "",
+) -> OutputVerdict:
+    """訳を投稿してよければ空の判定、ダメなら理由を返す。本文は返さない。
+
+    source_language は原文の言語。呼び出し側が知っているときは渡す。
+    空のときは、対象が共有表記の組に入る場合だけ言語判定で補う。
+    """
 
     text = translated or ""
     original = source or ""
@@ -195,10 +220,14 @@ def inspect_translation(source: str, translated: str, language: str) -> OutputVe
     if _too_long(original, text):
         return OutputVerdict("length", "")
     policy = language_script(language)
+    # 文字体系の表に無い言語は、共有表記の組に入るときだけ写しを見る。
+    # セルビア語・クロアチア語・ボスニア語は文字体系の行が無くても、この組で扱う。
+    if policy is None and not _in_shared_orthography(language):
+        return _PASS
+    if _is_verbatim_copy(original, text, language, source_language):
+        return OutputVerdict("verbatim_copy", "")
     if policy is None:
         return _PASS
-    if _is_verbatim_copy(original, text):
-        return OutputVerdict("verbatim_copy", "")
     script_verdict = _script_verdict(original, text, policy)
     if script_verdict is not None:
         return script_verdict
@@ -249,12 +278,67 @@ def _repetition(compact: str, source_compact: str) -> OutputVerdict | None:
     return None
 
 
-def _is_verbatim_copy(source: str, translated: str) -> bool:
+def _is_verbatim_copy(
+    source: str,
+    translated: str,
+    target_language: str,
+    source_language: str,
+) -> bool:
     if _is_proper_noun_only(translated):
         return False
     original = _fold_letters(source)
     copy = _fold_letters(translated)
-    return len(original) >= VERBATIM_MIN_LETTERS and original == copy
+    if len(original) < VERBATIM_MIN_LETTERS or original != copy:
+        return False
+    resolved = source_language.strip()
+    if not resolved and _in_shared_orthography(target_language):
+        resolved = _detect_source_language(source)
+    if resolved and _shares_orthography(resolved, target_language):
+        return False
+    return True
+
+
+def _orthography_labels(language: str) -> frozenset[str]:
+    code = (language or "").strip().lower().replace("_", "-")
+    if not code:
+        return frozenset()
+    labels = {code, _LANGUAGE_ALIASES.get(code, code)}
+    primary = code.split("-", 1)[0]
+    labels.add(primary)
+    labels.add(_LANGUAGE_ALIASES.get(primary, primary))
+    return frozenset(labels)
+
+
+def _in_shared_orthography(language: str) -> bool:
+    labels = _orthography_labels(language)
+    return any(labels & group for group in _SHARED_ORTHOGRAPHY_GROUPS)
+
+
+def _shares_orthography(source_language: str, target_language: str) -> bool:
+    """原文と対象が、同じ綴りを許し合う組に入っていれば True。"""
+
+    source = _orthography_labels(source_language)
+    target = _orthography_labels(target_language)
+    if not source or not target:
+        return False
+    return any(source & group and target & group for group in _SHARED_ORTHOGRAPHY_GROUPS)
+
+
+def _detect_source_language(text: str) -> str:
+    """原文言語が不明なときだけ使う。確信度が低い推測は空のままにする。"""
+
+    try:
+        from langdetect import DetectorFactory, LangDetectException, detect_langs
+    except ImportError:
+        return ""
+    DetectorFactory.seed = 0
+    try:
+        ranked = detect_langs(text)
+    except LangDetectException:
+        return ""
+    if not ranked or ranked[0].prob < SOURCE_LANGUAGE_MIN_PROBABILITY:
+        return ""
+    return ranked[0].lang or ""
 
 
 def _is_proper_noun_only(text: str) -> bool:
@@ -430,7 +514,13 @@ def _rare_kanji(source: str, translated: str) -> OutputVerdict | None:
             continue
         if char in allowed:
             continue
-        if 0x4E00 <= code <= 0x9FFF and is_common_japanese_kanji(char):
+        # 常用との照合は基本多言語面だけにしない。𠮟（U+20B9F）は補助漢字面にある。
+        # 集合に無い補助漢字面の字は、これまでどおり表外として落とす。
+        if _may_be_common_kanji(code) and is_common_japanese_kanji(char):
             continue
         return OutputVerdict("rare_kanji", "han")
+
+
+def _may_be_common_kanji(code: int) -> bool:
+    return 0x4E00 <= code <= 0x9FFF or 0x20000 <= code <= 0x3FFFF
     return None

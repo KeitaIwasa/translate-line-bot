@@ -368,3 +368,62 @@ def test_common_kanji_pass_and_lookalikes_do_not():
     for char in "冈昈发对龙门":
         assert not is_common_japanese_kanji(char), char
     assert inspect_translation("hello", "明日は再開です", "ja").ok
+
+
+def test_shared_orthography_copies_stay_and_untranslated_copies_do_not():
+    # インドネシア語とマレー語は綴りが同じことがある。原文言語が無くても残す。
+    malay = "Saya suka membaca buku."
+    assert inspect_translation(malay, malay, "ms").ok
+    assert inspect_translation(malay, malay, "ms", source_language="id").ok
+    assert inspect_translation(malay, malay, "id", source_language="ms").ok
+    assert inspect_translation(malay, malay, "ms-MY", source_language="id-ID").ok
+    # 呼び出し側が英語だと分かっている写しは、対象がマレー語でも落とす。
+    assert inspect_translation(malay, malay, "ms", source_language="en").check == "verbatim_copy"
+    assert inspect_translation(malay, malay, "fr").check == "verbatim_copy"
+
+    english = "Please do not scold him."
+    assert inspect_translation(english, english, "fr").check == "verbatim_copy"
+    assert inspect_translation(english, english, "de").check == "verbatim_copy"
+    assert inspect_translation(english, english, "ja").check == "verbatim_copy"
+    assert inspect_translation(english, english, "ms").check == "verbatim_copy"
+
+    norwegian = "Jeg liker å lese bøker hver dag."
+    assert inspect_translation(norwegian, norwegian, "da").ok
+    assert inspect_translation(norwegian, norwegian, "nb", source_language="nn").ok
+    assert inspect_translation(norwegian, norwegian, "sv", source_language="no").check == "verbatim_copy"
+
+    hindi = "मैं किताबें पढ़ना पसंद करता हूँ।"
+    assert inspect_translation(hindi, hindi, "ne").ok
+    assert inspect_translation(hindi, hindi, "mr", source_language="hi").ok
+    assert inspect_translation(hindi, hindi, "ja", source_language="hi").check == "verbatim_copy"
+
+    chinese = "你好，我今天很高兴见到你和爸爸。"
+    assert inspect_translation(chinese, chinese, "zh-tw").ok
+    assert inspect_translation(chinese, chinese, "yue", source_language="zh-cn").ok
+    assert inspect_translation(chinese, chinese, "zh-HK", source_language="zh-Hans").ok
+    assert inspect_translation(chinese, chinese, "ja", source_language="zh").check == "verbatim_copy"
+
+    croatian = "Dobro jutro, kako si danas?"
+    assert inspect_translation(croatian, croatian, "sr").ok
+    assert inspect_translation(croatian, croatian, "bs", source_language="hr").ok
+    assert inspect_translation(english, english, "hr").check == "verbatim_copy"
+    assert inspect_translation(english, english, "sr", source_language="en").check == "verbatim_copy"
+
+    # 原文言語が曖昧な混在文は、共有組へ写しただけのものとして落とす。
+    mixed = "Hello everyone. Saya suka membaca buku."
+    assert inspect_translation(mixed, mixed, "ms").check == "verbatim_copy"
+
+
+def test_jouyou_kanji_outside_the_bmp_is_allowed():
+    scold = "\U00020b9f"
+    assert ord(scold) == 0x20B9F
+    assert is_common_japanese_kanji(scold)
+    assert inspect_translation(
+        "Please do not scold him.",
+        f"彼を{scold}らないでください。",
+        "ja",
+    ).ok
+    rare = "\U00020000"
+    assert not is_common_japanese_kanji(rare)
+    verdict = inspect_translation("hello", f"これは{rare}です。", "ja")
+    assert verdict.check == "rare_kanji"

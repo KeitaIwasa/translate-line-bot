@@ -78,5 +78,6 @@ class TranslationService:
             timestamp=timestamp,
             candidate_languages=list(dict.fromkeys(filtered_targets)),
             context_messages=list(context_messages),
+            source_language=detected_lang,
         )
         return self._translator.translate(request)
