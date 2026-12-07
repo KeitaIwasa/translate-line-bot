@@ -243,6 +243,56 @@ def test_payment_path_imports_stripe():
     assert "payment-ok" in _run(script)
 
 
+def test_language_detection_waits_until_profiles_are_loaded():
+    """読み込み途中の factory で判定せず、両方の直接経路が完了を待つ。"""
+
+    script = r'''
+    import threading
+    import langdetect.detector_factory as factory
+
+    from src.domain.services.language_detection_service import LanguageDetectionService
+    from src.domain.services.translation_service import detect_language
+    from src.infra.runtime_warmup import ensure_language_profiles
+
+    original_load = factory.DetectorFactory.load_profile
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(self, directory):
+        started.set()
+        if not release.wait(timeout=2):
+            raise RuntimeError("release timed out")
+        return original_load(self, directory)
+
+    factory.DetectorFactory.load_profile = slow
+    factory._factory = None
+    text = "This is a sufficiently long English sentence about the weather today."
+    loader = threading.Thread(target=ensure_language_profiles)
+    loader.start()
+    if not started.wait(timeout=2):
+        raise SystemExit("profile load did not start")
+    outcome = {}
+
+    def run():
+        outcome["service"] = LanguageDetectionService().detect(text)
+        outcome["direct"] = detect_language(text)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join(timeout=0.2)
+    if "service" in outcome or "direct" in outcome:
+        release.set()
+        raise SystemExit("detection ran before profiles finished: %r" % outcome)
+    release.set()
+    loader.join(timeout=2)
+    worker.join(timeout=2)
+    if outcome.get("service") != "en" or outcome.get("direct") != "en":
+        raise SystemExit("unexpected detection: %r" % outcome)
+    print("profiles-ok")
+    '''
+    assert "profiles-ok" in _run(script)
+
+
 def test_private_chat_path_imports_openai_agents():
     script = """
     import sys

@@ -334,6 +334,8 @@ class LanguageDetectionService:
         if not text:
             return ""
         try:
+            # 起動時の読み込みと重なっても、全プロファイルが揃ってから判定する
+            ensure_language_profiles()
             return detect(text)
         except LangDetectException:
             return ""
