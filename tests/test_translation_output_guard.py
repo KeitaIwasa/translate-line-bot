@@ -8,7 +8,11 @@ import pytest
 
 from src.domain.models import TranslationRequest
 from src.domain.services.japanese_common_kanji import is_common_japanese_kanji
-from src.domain.services.translation_output_guard import inspect_translation
+from src.domain.services.translation_output_guard import (
+    count_non_ascii_letter_escapes,
+    inspect_translation,
+    token_count_is_inflated,
+)
 from src.infra.gemini_generation_config import (
     OUTPUT_TOKEN_CEILING,
     OUTPUT_TOKEN_FLOOR,
@@ -45,10 +49,21 @@ class _QueueSession:
         return _Response(self._bodies.pop(0))
 
 
-def _body(translations, finish="STOP", raw_text=None):
+def _body(
+    translations,
+    finish="STOP",
+    raw_text=None,
+    candidates_tokens=None,
+    thoughts_tokens=None,
+    ensure_ascii=False,
+):
     if raw_text is None:
-        raw_text = json.dumps({"translations": translations}, ensure_ascii=False)
-    return {
+        raw_text = json.dumps(
+            {"translations": translations},
+            ensure_ascii=ensure_ascii,
+            separators=(",", ":") if ensure_ascii else None,
+        )
+    body = {
         "candidates": [
             {
                 "finishReason": finish,
@@ -56,6 +71,24 @@ def _body(translations, finish="STOP", raw_text=None):
             }
         ]
     }
+    if candidates_tokens is not None:
+        usage = {"candidatesTokenCount": candidates_tokens}
+        if thoughts_tokens is not None:
+            usage["thoughtsTokenCount"] = thoughts_tokens
+        body["usageMetadata"] = usage
+    return body
+
+
+def _script_fill(alphabet: str, size: int) -> str:
+    """同じ並びが続かないように、文字表を素数で進める。"""
+
+    width = len(alphabet)
+    chars = []
+    state = 1
+    while len(chars) < size:
+        state = (state * 13 + 7) % (width * 11)
+        chars.append(alphabet[state % width])
+    return "".join(chars)
 
 
 def _client(session, model="gemini-3.5-flash-lite"):
@@ -412,6 +445,173 @@ def test_shared_orthography_copies_stay_and_untranslated_copies_do_not():
     # 原文言語が曖昧な混在文は、共有組へ写しただけのものとして落とす。
     mixed = "Hello everyone. Saya suka membaca buku."
     assert inspect_translation(mixed, mixed, "ms").check == "verbatim_copy"
+
+
+def test_short_cross_script_copy_is_untranslated_and_latin_names_stay():
+    assert inspect_translation("それは大変でしたね", "それは大変でしたね", "th").check == "untranslated"
+    assert inspect_translation("ありがとう", "ありがとう", "th").check == "untranslated"
+    # 原文の短い引用に、対象の文字が続いていれば写しではない。
+    assert inspect_translation("それは大変でしたね", "それは大変でしたねมันยากมาก", "th").ok
+    assert inspect_translation("John", "John", "th").ok
+    assert inspect_translation("haha", "hahaha", "th").ok
+    assert inspect_translation("Sita", "Sita", "ne").ok
+
+
+def test_token_inflation_ratio_matches_prod_shapes():
+    assert token_count_is_inflated(612, 100)
+    assert token_count_is_inflated(223, 35)
+    assert not token_count_is_inflated(213, 179)
+    assert not token_count_is_inflated(321, 92)
+    assert not token_count_is_inflated(18, 5)
+    assert not token_count_is_inflated(0, 100)
+
+
+def test_unicode_escapes_count_non_ascii_letters_only():
+    assert count_non_ascii_letter_escapes(r'{"text":"\u0e01\u0041"}') == 1
+    assert count_non_ascii_letter_escapes(r'{"text":"\\u0e01"}') == 0
+    raw = json.dumps({"text": "ขอบคุณ"}, ensure_ascii=True)
+    assert count_non_ascii_letter_escapes(raw) > 0
+    assert count_non_ascii_letter_escapes(json.dumps({"text": "ขอบคุณ"}, ensure_ascii=False)) == 0
+
+
+def test_inflated_tokens_retry_once_and_a_second_inflated_response_is_dropped(caplog):
+    caplog.set_level(logging.INFO)
+    thai = _script_fill("กขคงจฉชซญดตถทธนบปผฝพฟภมยรลวสหอ", 100)
+    session = _QueueSession(
+        [
+            _body(
+                [{"lang": "th", "text": thai}],
+                candidates_tokens=612,
+                ensure_ascii=True,
+            ),
+            _body(
+                [{"lang": "th", "text": "พรุ่งนี้ประชุม"}],
+                candidates_tokens=20,
+            ),
+        ]
+    )
+
+    results = _client(session).translate(_request("それは大変でしたね", ["th"]))
+
+    assert [item.text for item in results] == ["พรุ่งนี้ประชุม"]
+    assert len(session.calls) == 2
+    assert RETRY_INSTRUCTION in _system(session.calls[1])
+    assert "temperature" not in _payload(session.calls[1])["generationConfig"]
+    assert "check=token_inflation" in caplog.text
+    assert "candidates_tokens=612" in caplog.text
+    assert "visible_chars=100" in caplog.text
+    assert "confirmed=1" in caplog.text
+    assert thai not in caplog.text
+    assert "それは大変でしたね" not in caplog.text
+
+    again = _QueueSession(
+        [
+            _body([{"lang": "th", "text": thai}], candidates_tokens=612),
+            _body([{"lang": "th", "text": thai}], candidates_tokens=612),
+        ]
+    )
+    assert _client(again).translate(_request("hello", ["th"])) == []
+    assert len(again.calls) == 2
+
+
+def test_normal_token_ratios_do_not_retry():
+    thai = _script_fill("กขคงจฉชซญดตถทธนบปผฝพฟภมยรลวสหอ", 179)
+    one = _QueueSession(
+        [
+            _body(
+                [{"lang": "th", "text": thai}],
+                candidates_tokens=213,
+                thoughts_tokens=900,
+            )
+        ]
+    )
+    assert [item.text for item in _client(one).translate(_request("明日の会議です", ["th"]))] == [thai]
+    assert len(one.calls) == 1
+
+    myanmar = "မနက်ဖြန် ဆယ်နာရီမှာ အစည်းအဝေးရှိပါတယ်။ စာရွက်အသစ်ကို ကြည့်ပေးပါ။"[:30]
+    nepali = _script_fill("कखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसह", 31)
+    vietnamese = "Cuoc hop ngay mai luc muoi gio."
+    assert len(myanmar) + len(nepali) + len(vietnamese) == 92
+    three = _QueueSession(
+        [
+            _body(
+                [
+                    {"lang": "my", "text": myanmar},
+                    {"lang": "ne", "text": nepali},
+                    {"lang": "vi", "text": vietnamese},
+                ],
+                candidates_tokens=321,
+            )
+        ]
+    )
+    results = _client(three).translate(_request("hello from the group", ["my", "ne", "vi"]))
+    assert [item.lang for item in results] == ["my", "ne", "vi"]
+    assert len(three.calls) == 1
+
+    short = _QueueSession(
+        [
+            _body(
+                [{"lang": "ja", "text": "こんにちは"}],
+                candidates_tokens=18,
+                thoughts_tokens=500,
+                ensure_ascii=True,
+            )
+        ]
+    )
+    hello = _client(short).translate(_request("Hello", ["ja"]))
+    assert [item.text for item in hello] == ["こんにちは"]
+    assert len(short.calls) == 1
+
+
+def test_escaped_json_alone_is_logged_and_a_lao_mark_still_fails(caplog):
+    caplog.set_level(logging.INFO)
+    # (d) Hello に対する、文字としては日本語の無意味な列。エスケープだけでは落とさない。
+    nonsense = "ねこがやねでねている"
+    kept = _QueueSession(
+        [
+            _body(
+                [{"lang": "ja", "text": nonsense}],
+                candidates_tokens=18,
+                ensure_ascii=True,
+            )
+        ]
+    )
+    assert [item.text for item in _client(kept).translate(_request("Hello", ["ja"]))] == [nonsense]
+    assert len(kept.calls) == 1
+    assert "confirmed=0" in caplog.text
+    assert "check=token_inflation" not in caplog.text
+    assert nonsense not in caplog.text
+
+    caplog.clear()
+    thai = _script_fill("กขคงจฉชซญดตถทธนบปผฝพฟภมยรลวสหอ", 34) + "ກ"
+    assert len(thai) == 35
+    assert inspect_translation("hello", thai, "th").check == "foreign_script"
+    session = _QueueSession(
+        [
+            _body([{"lang": "th", "text": thai}], candidates_tokens=223, ensure_ascii=True),
+            _body([{"lang": "th", "text": "สวัสดี"}], candidates_tokens=12),
+        ]
+    )
+    results = _client(session).translate(_request("Hello", ["th"]))
+    assert [item.text for item in results] == ["สวัสดี"]
+    assert "check=token_inflation" in caplog.text
+    assert "visible_chars=35" in caplog.text
+    assert "candidates_tokens=223" in caplog.text
+    assert "confirmed=1" in caplog.text
+    assert thai not in caplog.text
+
+
+def test_short_japanese_copy_into_thai_is_retried():
+    session = _QueueSession(
+        [
+            _body([{"lang": "th", "text": "それは大変でしたね"}]),
+            _body([{"lang": "th", "text": "มันยากมากเลยนะ"}]),
+        ]
+    )
+    results = _client(session).translate(_request("それは大変でしたね", ["th"]))
+    assert [item.text for item in results] == ["มันยากมากเลยนะ"]
+    assert len(session.calls) == 2
+    assert _targets(session.calls[1]) == ["th"]
 
 
 def test_jouyou_kanji_outside_the_bmp_is_allowed():

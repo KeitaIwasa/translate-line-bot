@@ -11,7 +11,12 @@ import requests
 
 from src.domain.models import TranslationRequest, TranslationResult
 from src.domain.ports import TranslationPort
-from src.domain.services.translation_output_guard import OutputVerdict, inspect_translation
+from src.domain.services.translation_output_guard import (
+    OutputVerdict,
+    count_non_ascii_letter_escapes,
+    inspect_translation,
+    token_count_is_inflated,
+)
 from src.infra.gemini_errors import GeminiRateLimitError
 from src.infra.gemini_generation_config import build_generation_config, output_token_budget
 from src.infra.provider_failure import post_gemini
@@ -120,6 +125,9 @@ class _ParsedGeneration:
     results: list[TranslationResult]
     failure: str
     output_len: int
+    candidates_tokens: int = 0
+    visible_chars: int = 0
+    ascii_escapes: int = 0
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,7 @@ class GeminiTranslationAdapter(TranslationPort):
             first,
             source_language=request.source_language,
         )
+        self._log_ascii_escapes(first, confirmed=bool(first.failure or rejected))
         if first.failure or rejected:
             # 品質の落ちはここだけで1回やり直す。例外にすると外側の再試行と重なる。
             retry_targets = rejected or targets
@@ -186,11 +195,12 @@ class GeminiTranslationAdapter(TranslationPort):
                 strict=True,
                 token_multiplier=multiplier,
             )
-            accepted_retry, _rejected_retry = self._split_results(
+            accepted_retry, rejected_retry = self._split_results(
                 source_text,
                 second,
                 source_language=request.source_language,
             )
+            self._log_ascii_escapes(second, confirmed=bool(second.failure or rejected_retry))
             retry_codes = {lang.lower() for lang in retry_targets}
             accepted = [
                 item for item in accepted if item.lang.lower() not in retry_codes
@@ -379,7 +389,31 @@ class GeminiTranslationAdapter(TranslationPort):
             and item["text"].strip()
             and str(item["lang"]).lower() in allowed
         ]
-        return _ParsedGeneration(finish, results, "", len(part_text))
+        visible_chars = sum(len(item.text) for item in results)
+        candidates_tokens = _candidates_token_count(body)
+        escapes = count_non_ascii_letter_escapes(part_text)
+        failure = ""
+        if token_count_is_inflated(candidates_tokens, visible_chars):
+            # 見えている訳に対して候補トークンが多すぎる応答は、言語を分けずやり直す。
+            failure = "token_inflation"
+            self._log_rejection(
+                lang="",
+                verdict=OutputVerdict(failure, ""),
+                source_len=len(source_text),
+                output_len=visible_chars,
+                finish_reason=finish,
+                candidates_tokens=candidates_tokens,
+                visible_chars=visible_chars,
+            )
+        return _ParsedGeneration(
+            finish,
+            results,
+            failure,
+            len(part_text),
+            candidates_tokens,
+            visible_chars,
+            escapes,
+        )
 
     def _split_results(
         self,
@@ -423,16 +457,34 @@ class GeminiTranslationAdapter(TranslationPort):
         source_len: int,
         output_len: int,
         finish_reason: str,
+        candidates_tokens: int = 0,
+        visible_chars: int = 0,
     ) -> None:
         # 原文も訳も出さない。言語、落ちた検査、長さ、終了理由だけ。
         logger.info(
-            "Translation output rejected | lang=%s check=%s detail=%s source_len=%s output_len=%s finish_reason=%s",
+            "Translation output rejected | lang=%s check=%s detail=%s source_len=%s output_len=%s finish_reason=%s candidates_tokens=%s visible_chars=%s",
             lang,
             verdict.check,
             verdict.detail,
             source_len,
             output_len,
             finish_reason,
+            candidates_tokens,
+            visible_chars,
+        )
+
+    @staticmethod
+    def _log_ascii_escapes(generation: _ParsedGeneration, *, confirmed: bool) -> None:
+        """\\uXXXX は弱い信号。単独では落とさず、他の落ちと重なったときだけ confirmed にする。"""
+
+        if generation.ascii_escapes <= 0:
+            return
+        logger.info(
+            "Translation ascii escapes | escapes=%s confirmed=%s candidates_tokens=%s visible_chars=%s",
+            generation.ascii_escapes,
+            int(confirmed),
+            generation.candidates_tokens,
+            generation.visible_chars,
         )
 
     @staticmethod
@@ -495,6 +547,20 @@ class GeminiTranslationAdapter(TranslationPort):
             ),
         }
         return payload
+
+
+def _candidates_token_count(body: dict) -> int:
+    """usageMetadata.candidatesTokenCount だけを使う。思考トークンは足さない。"""
+
+    if not isinstance(body, dict):
+        return 0
+    usage = body.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return 0
+    raw = usage.get("candidatesTokenCount")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return raw
 
 
 def _truncate_with_ellipsis(text: str, limit: int) -> str:

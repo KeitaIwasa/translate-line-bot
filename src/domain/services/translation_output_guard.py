@@ -3,6 +3,7 @@
 言語ごとの期待する文字体系は表で持つ。表に無い言語コードは通す。
 繰り返しと異常な長さだけは、言語に関係なく落とす。
 全文一致は、表記を共有する言語の組だけ残し、それ以外は写しとして落とす。
+期待する文字が無く、原文の文字だけが並ぶ短い写しも落とす。
 """
 
 from __future__ import annotations
@@ -39,6 +40,15 @@ SOURCE_LANGUAGE_MIN_PROBABILITY = 0.9
 NAME_MAX_WORDS = 4
 # 原文にある別文字体系は、引用や名前の短い分だけ許す。文ごとの写しは許さない。
 SOURCE_QUOTE_MAX = 16
+# 期待する文字が無く、非ラテン文字のこの割合以上が原文からの引用なら未翻訳。
+UNTRANSLATED_QUOTE_RATIO = 0.8
+
+# 候補トークン（思考は含めない）が、見えている訳の文字数に対して多すぎるときの床と倍率。
+# 612/100 と 223/35 は超え、213/179、321/92、18/5 は超えない。
+TOKEN_INFLATION_FLOOR = 64
+TOKEN_INFLATION_PER_CHAR = 4
+
+_UNICODE_ESCAPE_RE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
 
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.\w+\b")
@@ -456,6 +466,9 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
     expected_count = 0
     latin_count = 0
     quoted = 0
+    quoted_other = 0
+    quoted_extra = 0
+    quoted_scripts: dict[str, int] = {}
     extra_counts: dict[str, int] = {}
     foreign_counts: dict[str, int] = {}
     for char in scored:
@@ -471,6 +484,11 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
         # 原文にある字（引用や名前）は、短い分だけ別文字体系でも数えない。
         if char in source_chars and quoted < SOURCE_QUOTE_MAX:
             quoted += 1
+            if script in policy.extra:
+                quoted_extra += 1
+            else:
+                quoted_other += 1
+                quoted_scripts[script] = quoted_scripts.get(script, 0) + 1
             continue
         if script in policy.extra:
             extra_counts[script] = extra_counts.get(script, 0) + 1
@@ -483,9 +501,16 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
     for script, count in extra_counts.items():
         if count > policy.extra_limit:
             return OutputVerdict("foreign_script", script)
+    # 引用枠に収まる短い写しは、期待する文字が一つも無いと素通りしていた。
+    if expected_count == 0 and _quoted_output_is_untranslated(
+        quoted_other,
+        quoted_extra + sum(extra_counts.values()),
+    ):
+        script = max(quoted_scripts, key=quoted_scripts.get) if quoted_scripts else ""
+        return OutputVerdict("untranslated", script)
     if expected_count == 0:
         extra_total = sum(extra_counts.values())
-        if latin_count == 0 and extra_total == 0:
+        if latin_count == 0 and extra_total == 0 and quoted_other == 0:
             return None
         if extra_total == 0 and (
             _is_single_latin_token(scored, latin_count) or _is_proper_noun_only(scored)
@@ -497,6 +522,36 @@ def _script_verdict(source: str, translated: str, policy: LanguageScript) -> Out
         if latin_count > allowance:
             return OutputVerdict("foreign_script", "latin")
     return None
+
+
+def _quoted_output_is_untranslated(quoted_other: int, other_non_latin: int) -> bool:
+    """期待する文字が無く、非ラテン文字のほとんどが原文の引用なら True。"""
+
+    non_latin = quoted_other + other_non_latin
+    if quoted_other <= 0 or non_latin <= 0:
+        return False
+    return quoted_other / non_latin >= UNTRANSLATED_QUOTE_RATIO
+
+
+def token_count_is_inflated(candidates_tokens: int, visible_chars: int) -> bool:
+    """候補トークンが見えている訳に対して多すぎれば True。思考トークンは数に入れない。"""
+
+    if candidates_tokens <= 0:
+        return False
+    limit = max(TOKEN_INFLATION_FLOOR, TOKEN_INFLATION_PER_CHAR * max(visible_chars, 0))
+    return candidates_tokens > limit
+
+
+def count_non_ascii_letter_escapes(raw_json: str) -> int:
+    """ensure_ascii 形式の \\uXXXX のうち、非 ASCII の文字だけを数える。"""
+
+    count = 0
+    for match in _UNICODE_ESCAPE_RE.finditer(raw_json or ""):
+        code = int(match.group(1), 16)
+        # ASCII の \u0041 のような逃げは数えない。文字以外（句読点・絵文字）も数えない。
+        if code >= 0x80 and unicodedata.category(chr(code)).startswith("L"):
+            count += 1
+    return count
 
 
 def _is_single_latin_token(text: str, latin_count: int) -> bool:
