@@ -12,7 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Sequence
 
-from ...infra.jev_language_reader import LANGUAGE_CATALOG, LANGUAGE_NAMES
+from ...infra.language_catalog import LANGUAGE_CATALOG, LANGUAGE_NAMES
 from .explicit_language_reset import is_explicit_language_reset
 from .language_names import (
     ENGLISH_LANGUAGE_NAMES,

@@ -5,7 +5,7 @@ from typing import Dict, List, Sequence, Tuple
 
 from .. import models
 from ..ports import LanguagePreferencePort, MessageRepositoryPort
-from ...infra.jev_language_reader import LANGUAGE_NAMES
+from ...infra.language_catalog import LANGUAGE_NAMES
 from .interface_translation_service import InterfaceTranslationService
 from .language_mention import (
     enrollment_prompt,

@@ -14,7 +14,7 @@ from .domain.services.language_settings_service import (
     resolve_group_language_limit,
 )
 from .domain.services.language_update import decide_language_update
-from .infra.jev_language_reader import LANGUAGE_CATALOG, LANGUAGE_NAMES
+from .infra.language_catalog import LANGUAGE_CATALOG, LANGUAGE_NAMES
 from .infra.signed_token import TokenError, verify_token
 from .presentation.group_language_page import (
     language_option_label,

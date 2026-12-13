@@ -3,16 +3,53 @@ from __future__ import annotations
 import logging
 import select
 import socket
+import threading
 import time
 from contextlib import contextmanager
 from typing import Optional
 
-from psycopg_pool import ConnectionPool
-
 from .neon_endpoint import connection_kwargs, log_neon_endpoint, resolve_neon_dsn, summarize_neon_dsn
-from .provider_failure import is_database_connection_failure
 
 logger = logging.getLogger(__name__)
+
+# テストはここを差し替える。未設定のときは最初のプール生成で psycopg_pool を読む。
+ConnectionPool = None
+
+
+def _add_connection_task(pool):
+    """切った接続の代わりをプールに足すタスク。
+
+    本番は psycopg_pool の AddConnection を使う。
+    テストが psycopg_pool という名前だけを差し替えているときは、同じ名前のタスクを渡す。
+    """
+
+    try:
+        from psycopg_pool.pool import AddConnection
+    except ImportError:
+        class AddConnection:  # noqa: N801 - 実クラスと同じタスク名
+            def __init__(self, target) -> None:
+                self.pool = target
+
+    return AddConnection(pool)
+
+
+def _db_connection_failure(exc: BaseException) -> bool:
+    """接続エラーの判定は失敗したときだけ読む。起動時の import には載せない。"""
+
+    from .provider_failure import is_database_connection_failure
+
+    return is_database_connection_failure(exc)
+
+
+def _connection_pool_class():
+    """psycopg_pool は接続を開くスレッドの中で読む。起動時の import には載せない。"""
+
+    global ConnectionPool
+    if ConnectionPool is None:
+        from psycopg_pool import ConnectionPool as _Pool
+
+        ConnectionPool = _Pool
+    return ConnectionPool
 
 # Neon の compute は約5分で止まる。それより前に捨て、閉じられた接続をクエリに使わない。
 # アイドル中の生存確認クエリは打たない。compute を起こさず、温かい経路の往復も増やさない。
@@ -38,7 +75,8 @@ class NeonClient:
         # min_size=1 でコールドスタート時の接続は1本。2本目は翻訳と履歴取得の並行時に開く。
         # プールの寿命は長めにし、使われていない時間は checkout 側で見る。
         # Lambda が凍結している間、背景ワーカーは動かない。
-        self._pool = ConnectionPool(
+        pool_cls = _connection_pool_class()
+        self._pool = pool_cls(
             conninfo=resolved,
             min_size=min_size,
             max_size=max_size,
@@ -128,10 +166,8 @@ class NeonClient:
         schedule = getattr(self._pool, "run_task", None)
         if closer is not None and schedule is not None:
             try:
-                from psycopg_pool.pool import AddConnection
-
                 closer(conn)
-                schedule(AddConnection(self._pool))
+                schedule(_add_connection_task(self._pool))
             except Exception:
                 logger.warning("failed to discard stale Neon connection", exc_info=True)
             return
@@ -175,7 +211,7 @@ class _Lease:
         try:
             self._enter_transaction()
         except Exception as exc:
-            if self.retried or not is_database_connection_failure(exc):
+            if self.retried or not _db_connection_failure(exc):
                 raise
             logger.warning(
                 "Neon transaction did not start; opening a fresh connection | error=%s",
@@ -191,7 +227,7 @@ class _Lease:
     def retry_connection(self, exc: BaseException) -> bool:
         """まだ1文も成功していない接続エラーなら、接続を替えて True を返す。"""
 
-        if self.retried or self.statements or not is_database_connection_failure(exc):
+        if self.retried or self.statements or not _db_connection_failure(exc):
             return False
         logger.warning(
             "Neon connection failed before any statement; retrying once | error=%s",
@@ -229,7 +265,7 @@ class _Lease:
             logger.warning("Neon rollback failed", exc_info=True)
 
     def note_failure(self, exc: BaseException) -> None:
-        if is_database_connection_failure(exc) or _is_closed(self.conn):
+        if _db_connection_failure(exc) or _is_closed(self.conn):
             self.broken = True
 
     def release(self) -> None:
@@ -389,10 +425,52 @@ def _socket_unusable(sock) -> bool:
 
 
 _client: Optional[NeonClient] = None
+_opener: Optional[threading.Thread] = None
+_open_error: Optional[BaseException] = None
+_client_lock = threading.Lock()
+
+
+def prepare_client(dsn: str) -> None:
+    """接続プールを1回だけ、呼び出し側を待たせずに開き始める。
+
+    Lambda の起動では、このあと続くモジュール読み込みと重ねる。
+    最初のクエリは get_client が開き終わるまで待つ。
+    """
+
+    global _opener
+    with _client_lock:
+        if _client is not None or _opener is not None:
+            return
+
+        def _open() -> None:
+            global _open_error
+            try:
+                _build_client(dsn)
+            except BaseException as exc:  # 接続失敗は最初の get_client へ渡す
+                _open_error = exc
+
+        _opener = threading.Thread(target=_open, name="neon-pool", daemon=True)
+        _opener.start()
 
 
 def get_client(dsn: str) -> NeonClient:
+    """プロセス内でプールは1つ。裏で開き始めているときは、それを待つ。"""
+
+    with _client_lock:
+        opener = _opener
+        client = _client
+    if client is not None:
+        return client
+    if opener is not None and opener is not threading.current_thread() and opener.is_alive():
+        opener.join()
+    return _build_client(dsn)
+
+
+def _build_client(dsn: str) -> NeonClient:
     global _client
-    if _client is None:
-        _client = NeonClient(dsn)
-    return _client
+    with _client_lock:
+        if _open_error is not None and _client is None:
+            raise _open_error
+        if _client is None:
+            _client = NeonClient(dsn)
+        return _client

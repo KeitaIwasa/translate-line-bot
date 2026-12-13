@@ -8,6 +8,8 @@ import langdetect.detector_factory as _langdetect_factory
 from langdetect import DetectorFactory, LangDetectException, detect
 from langdetect.detector import Detector
 
+from ...infra.runtime_warmup import ensure_language_profiles
+
 # 乱数シードを固定して言語判定結果のブレを防ぐ
 DetectorFactory.seed = 0
 
@@ -332,6 +334,8 @@ class LanguageDetectionService:
         if not text:
             return ""
         try:
+            # 起動時の読み込みと重なっても、全プロファイルが揃ってから判定する
+            ensure_language_profiles()
             return detect(text)
         except LangDetectException:
             return ""
@@ -645,7 +649,7 @@ def _linguistic_stats(text: str) -> tuple[int, int]:
 def _detect_restricted(text: str, languages: Sequence[str]) -> tuple[str, float] | None:
     """グループ言語だけを事前確率にして、最有力の言語と確度を返す。"""
 
-    _langdetect_factory.init_factory()
+    ensure_language_profiles()
     known = set(_langdetect_factory._factory.get_lang_list())
     prior = {lang: 1.0 for lang in languages if lang in known}
     if len(prior) < 2:
@@ -961,7 +965,7 @@ def _profile_names() -> frozenset[str]:
     if _PROFILE_NAMES is None:
         import langdetect.detector_factory as detector_factory
 
-        detector_factory.init_factory()
+        ensure_language_profiles()
         _PROFILE_NAMES = frozenset(detector_factory._factory.langlist)
     return _PROFILE_NAMES
 
@@ -971,7 +975,7 @@ def _detector_for(profiles: frozenset[str]) -> Detector:
 
     import langdetect.detector_factory as detector_factory
 
-    detector_factory.init_factory()
+    ensure_language_profiles()
     base = detector_factory._factory
     indices = [index for index, lang in enumerate(base.langlist) if lang in profiles]
     return _SharedProfileDetector(base, indices)

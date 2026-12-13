@@ -13,6 +13,7 @@ except Exception:  # pragma: no cover - optional dependency fallback
     def detect(_text: str) -> str:
         return ""
 
+from ...infra.runtime_warmup import ensure_language_profiles
 from ..models import ContextMessage, TranslationRequest, TranslationResult
 from ..ports import TranslationPort
 from .language_detection_service import LanguageDetectionService
@@ -22,8 +23,12 @@ logger = logging.getLogger(__name__)
 
 def detect_language(text: str) -> str:
     try:
+        # langdetect.detect は読み込み途中の factory を使う。先に完了を待つ。
+        ensure_language_profiles()
         return detect(text)
     except LangDetectException:
+        return ""
+    except ModuleNotFoundError:
         return ""
 
 
