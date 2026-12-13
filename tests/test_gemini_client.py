@@ -121,8 +121,10 @@ def test_translate_builds_payload_and_filters_translations(monkeypatch, fixed_da
     assert payload["generationConfig"] == {
         "responseMimeType": "application/json",
         "responseSchema": TRANSLATION_SCHEMA,
+        "maxOutputTokens": 1024,
         "thinkingConfig": {"thinkingLevel": "minimal"},
     }
+    assert "romanized Nepali" in payload["systemInstruction"]["parts"][0]["text"]
 
 
 def test_translate_skips_request_when_no_targets(monkeypatch, fixed_datetime):
@@ -225,3 +227,38 @@ def test_translate_skips_thought_part_and_trailing_yao(monkeypatch, fixed_dateti
 
     assert translations[0].text == "Language settings"
     assert "耀" not in translations[0].text
+
+
+def test_translate_uses_json_part_after_a_preamble(monkeypatch, fixed_datetime):
+    """前置きのあとにある JSON を読む。最初の非 JSON で探索を終えない。"""
+
+    payload = {"translations": [{"lang": "ja", "text": "こんにちは"}]}
+    session = DummySession(
+        response_data={
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "Here is the translation."},
+                            {"text": json.dumps(payload, ensure_ascii=False)},
+                            {"text": "Done."},
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr("infra.gemini_translation.requests.Session", lambda: session)
+    client = GeminiTranslationAdapter(api_key="api-key", model="gemini-3.5-flash-lite")
+    request = TranslationRequest(
+        sender_name="Bob",
+        message_text="Hello",
+        timestamp=fixed_datetime,
+        candidate_languages=["ja"],
+        context_messages=[],
+    )
+
+    translations = client.translate(request)
+
+    assert translations[0].text == "こんにちは"
+    assert len(session.calls) == 1

@@ -22,6 +22,19 @@ def test_latest_flash_alias_uses_gemini_3_compatible_config():
     assert "thinkingBudget" not in config["thinkingConfig"]
 
 
+def test_gemini_3_can_cap_output_tokens_without_sending_temperature():
+    config = build_generation_config(
+        "gemini-3.5-flash-lite",
+        SCHEMA,
+        max_output_tokens=1024,
+        temperature=0,
+    )
+
+    assert config["maxOutputTokens"] == 1024
+    assert "temperature" not in config
+    assert config["thinkingConfig"] == {"thinkingLevel": "minimal"}
+
+
 def test_gemini_2_5_models_keep_legacy_compatible_config():
     config = build_generation_config("gemini-2.5-flash", SCHEMA)
 
@@ -31,3 +44,10 @@ def test_gemini_2_5_models_keep_legacy_compatible_config():
         "responseSchema": SCHEMA,
         "thinkingConfig": {"thinkingBudget": 0},
     }
+
+
+def test_gemini_2_5_retry_can_set_temperature_zero():
+    config = build_generation_config("gemini-2.5-flash", SCHEMA, temperature=0)
+
+    assert config["temperature"] == 0
+    assert config["thinkingConfig"] == {"thinkingBudget": 0}
