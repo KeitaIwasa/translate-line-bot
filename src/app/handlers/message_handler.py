@@ -2894,14 +2894,14 @@ class MessageHandler:
 
         languages = self._notice_languages(event.group_id or "")
         reset_date = self._resolve_quota_reset_date(period_key=period_key, period_end=period_end)
-        headline, bodies, _button = self._free_limit_copy(languages, limit, reset_date)
+        headline, bodies, button = self._free_limit_copy(languages, limit, reset_date)
         lines = [headline, *bodies]
         url = self._subscription_service.create_checkout_url(event.group_id or "")
         if not url:
             lines.append("(Unable to generate purchase link at this time, please contact administrator.)")
         messages = [{"type": "text", "text": "\n\n".join(lines)[:5000]}]
         if url:
-            messages.append({"type": "text", "text": url})
+            messages.append(build_plan_link_message(url, button_text=button, label=button))
         self._reply_messages(event, messages)
 
     def _build_free_limit_flex_message(
@@ -3310,7 +3310,7 @@ class MessageHandler:
         )
         messages = [{"type": "text", "text": notice_text[:5000]}]
         if url:
-            messages.append({"type": "text", "text": url})
+            messages.append(build_plan_link_message(url))
         self._reply_messages(event, messages)
 
     def _build_multilingual_notice(

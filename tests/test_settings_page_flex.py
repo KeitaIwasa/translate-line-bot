@@ -1,8 +1,11 @@
 """言語設定ページの長い URL は、本文ではなく Flex のボタンで送る。"""
 
+from src.app.handlers.postback_handler import PostbackHandler
 from src.domain import models
 from src.presentation.guidance_cards import settings_link_copy
 from src.presentation.rich_message import utf16_len
+from tests.destructive_confirm_support import destructive_postbacks
+from tests.test_language_enrollment import RecordingLineClient, RecordingRepo, _settings_event, _settings_handler
 from tests.test_language_setup_flow import _Line, _Repo, _Subs, _event, _handler
 
 
@@ -127,6 +130,146 @@ def test_settings_reply_button_uses_the_same_url():
     assert action["uri"] in _uris(flex)
     assert "http" not in str(flex["contents"]["body"])
     assert flex["altText"] == "言語設定"
+
+
+def _text_nodes(message):
+    found = []
+
+    def _walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "text" and isinstance(node.get("text"), str):
+                found.append(node["text"])
+            for value in node.values():
+                _walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(message)
+    return found
+
+
+def test_add_confirmation_is_a_flex_button_without_a_raw_url():
+    repo = _Repo(["en"])
+    line = _Line()
+    subs = _Subs()
+    handler = _handler(repo, line, subs)
+    decision = models.CommandDecision(
+        action="language_settings",
+        operation="add",
+        languages_to_add=[models.LanguageChoice(code="th", name="Thai")],
+        instruction_language="en",
+    )
+
+    assert handler._handle_language_settings(_event("Add Thai"), decision, "Add Thai") is True
+
+    assert repo.languages == ["en", "th"]
+    flex = line.last_messages[0]
+    assert flex["type"] == "flex"
+    assert "English and Thai have been set as the translation languages." in (line.last_text or "")
+    assert "ตั้งเป็น" in (line.last_text or "")
+    assert all("http" not in text for text in _text_nodes(flex["contents"]["body"]))
+    action = _footer_action(flex)
+    assert action["type"] == "uri"
+    assert "group-languages" in action["uri"]
+    assert action["label"] == "Language settings"
+    assert utf16_len(action["label"]) <= 20
+    assert flex["altText"] == "Language settings"
+    assert "http" not in flex["altText"]
+
+
+def test_confirmed_replace_and_initial_postback_use_the_same_button():
+    line = RecordingLineClient()
+    repo = RecordingRepo(["th", "ko"])
+    ask = _settings_handler(repo, line)
+    decision = models.CommandDecision(
+        action="language_settings",
+        operation="reset_all",
+        languages_to_add=[
+            models.LanguageChoice(code="en", name="English"),
+            models.LanguageChoice(code="th", name="Thai"),
+        ],
+        instruction_language="en",
+        explicit_reset=False,
+    )
+    assert ask._handle_language_settings(_settings_event("English and Thai"), decision, "English and Thai") is True
+    data = ""
+    for _label, payload_data, payload in destructive_postbacks(line):
+        if payload.get("action") == "ok":
+            data = payload_data
+    assert data
+    subs = _Subs()
+    PostbackHandler(line, repo, subscription_service=subs).handle(
+        models.PostbackEvent(
+            event_type="postback",
+            reply_token="token",
+            timestamp=0,
+            data=data,
+            user_id="U",
+            group_id="G",
+            sender_type="group",
+        )
+    )
+    flex = line.sent["messages"][0]
+    assert flex["type"] == "flex"
+    assert repo.languages == ["en", "th"]
+    assert "English and Thai have been set as the translation languages." in (line.last_text or "")
+    assert all("http" not in text for text in _text_nodes(flex["contents"]))
+    action = _footer_action(flex)
+    assert action["type"] == "uri"
+    assert "group-languages" in action["uri"]
+    assert action["label"] == "Language settings"
+    assert "http" not in flex["altText"]
+
+    class _ConfirmLine:
+        def __init__(self):
+            self.messages = None
+            self.last = None
+
+        def reply_messages(self, _token, messages):
+            self.messages = messages
+
+        def reply_text(self, _token, text):
+            self.last = text
+
+    class _ConfirmRepo:
+        def try_complete_group_languages(self, *_args, **_kwargs):
+            return True
+
+        def set_translation_enabled(self, *_args, **_kwargs):
+            return None
+
+    confirm_line = _ConfirmLine()
+    PostbackHandler(confirm_line, _ConfirmRepo(), subscription_service=_Subs()).handle(
+        models.PostbackEvent(
+            event_type="postback",
+            reply_token="token",
+            timestamp=0,
+            data=ask._encode_postback_payload(
+                {
+                    "kind": "language_confirm",
+                    "action": "confirm",
+                    "languages": [
+                        {"code": "en", "name": "English"},
+                        {"code": "th", "name": "Thai"},
+                    ],
+                    "primary_language": "en",
+                }
+            ),
+            user_id="U",
+            group_id="G",
+            sender_type="group",
+        )
+    )
+    saved = confirm_line.messages[0]
+    assert saved["type"] == "flex"
+    assert confirm_line.last is None
+    assert "English and Thai have been set as the translation languages." in str(saved["contents"]["body"])
+    assert all("http" not in text for text in _text_nodes(saved["contents"]["body"]))
+    saved_action = _footer_action(saved)
+    assert saved_action["type"] == "uri"
+    assert "group-languages" in saved_action["uri"]
+    assert saved_action["label"] == "Language settings"
 
 
 def test_replace_still_asks_for_confirmation_instead_of_opening_the_page():

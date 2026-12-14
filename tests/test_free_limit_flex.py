@@ -387,7 +387,9 @@ def test_text_fallback_keeps_the_claim_and_double_failure_releases_it():
     assert line.batches[0][0]["type"] == "text"
     assert "今月の無料メッセージ50件を使い切りました。" in line.batches[0][0]["text"]
     assert "LANG:" not in line.batches[0][0]["text"]
-    assert line.batches[0][1]["text"] == PLAN_URL
+    assert line.batches[0][1]["type"] == "template"
+    assert line.batches[0][1]["template"]["actions"][0]["uri"] == PLAN_URL
+    assert "http" not in line.batches[0][0]["text"]
 
     line.fail_times = 2
     repo.notice_plan = None

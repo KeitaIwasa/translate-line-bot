@@ -28,7 +28,7 @@ from ...domain.services.destructive_language_confirm import (
 from ...domain.services.language_settings_service import LanguageSettingsService
 from ...presentation.guidance_cards import settings_link_copy, settings_page_card
 from ...presentation.reply_formatter import strip_source_echo
-from ...presentation.rich_message import render_guidance
+from ...presentation.rich_message import render_guidance, split_urls
 from ..subscription_texts import (
     SUBS_CANCEL_ABORTED_TEXT,
     SUBS_CANCEL_DONE_TEXT,
@@ -140,7 +140,7 @@ class PostbackHandler:
             return
         if event.reply_token:
             url = self._language_settings_url(group_id, spec.family)
-            self._line.reply_text(
+            self._reply_link_card(
                 event.reply_token,
                 result_text(
                     self._repo,
@@ -149,6 +149,8 @@ class PostbackHandler:
                     url=url,
                     translate=self._interface_translate(),
                 ),
+                lang=spec.family,
+                url=url,
             )
 
     def _handle_language_confirm(self, event: models.PostbackEvent, payload: Dict) -> None:
@@ -179,7 +181,12 @@ class PostbackHandler:
                 )
                 return
             if event.reply_token and bundle.texts:
-                self._line.reply_text(event.reply_token, bundle.texts[0])
+                self._reply_link_card(
+                    event.reply_token,
+                    bundle.texts[0],
+                    lang=primary_language,
+                    url=self._language_settings_url(event.group_id, primary_language),
+                )
             if bundle.notice_kind == "stale":
                 logger.info(
                     "Stale language confirmation ignored",
@@ -257,7 +264,29 @@ class PostbackHandler:
         if reply_messages:
             reply_messages(event.reply_token, [message])
             return
-        self._line.reply_text(event.reply_token, text)
+        body, _found = split_urls(text)
+        self._line.reply_text(event.reply_token, (body or text)[:5000])
+
+    def _reply_link_card(self, reply_token: str, text: str, *, lang: str, url: str = "") -> None:
+        """説明文は Flex の本文、設定ページの URL はボタン。URL が無ければ平文。"""
+
+        body, found = split_urls(text or "")
+        link = (url or "").strip() or next((item for item in found if "group-languages" in item), "")
+        if not link and found:
+            link = found[0]
+        shown = (body or text or "").strip()
+        if not link:
+            self._line.reply_text(reply_token, shown[:5000])
+            return
+        label, alt = settings_link_copy(lang or "en", self._interface_translate())
+        rendered = render_guidance(
+            settings_page_card(shown, lang=lang or "en", url=link, label=label, alt_text=alt)
+        )
+        reply_messages = getattr(self._line, "reply_messages", None)
+        if rendered.flex is not None and callable(reply_messages):
+            reply_messages(reply_token, [rendered.flex])
+            return
+        self._line.reply_text(reply_token, shown[:5000])
 
     def _interface_translate(self):
         translate = getattr(self._interface_translation, "translate", None)
