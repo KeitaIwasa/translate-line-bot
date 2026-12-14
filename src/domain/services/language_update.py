@@ -409,6 +409,161 @@ def _write_for(mode: str, same: bool) -> str:
     raise ValueError(f"unknown language mode: {mode}")
 
 
+def preview_compound_steps(
+    steps: Sequence,
+    *,
+    current: Sequence[tuple[str, str]] = (),
+    limit: int,
+    family: str,
+    bot_name: str = "",
+) -> LanguageUpdate | None:
+    """手順を今の言語へ順に当てる。通らない手順があれば、1行と同じ断りを返す。
+
+    途中の1言語や、まだ続く追加はここでは拒まない。入れ替え元が無い、
+    削除対象が無い、結果が上限を超える、という時点で全体を止める。
+    """
+
+    codes = unique_language_codes([code for code, _name in _pairs(current)])
+    names = _names(_pairs(current))
+    pending: list[tuple[str, str]] = []
+    replacing = False
+    patched = False
+
+    def _remember(pairs: Sequence[tuple[str, str]]) -> None:
+        for code, name in pairs:
+            if code and name and not names.get(code):
+                names[code] = name
+
+    def _over_limit(projected: Sequence[str], requested: Sequence[tuple[str, str]], mode: str) -> LanguageUpdate:
+        notice = over_limit_notice(
+            family=family,
+            limit=limit,
+            current=[] if mode == "replace" or replacing else codes,
+            requested=requested,
+            mode="replace" if mode == "replace" else "add",
+            remove=() if mode != "add_remove" else (),
+        )
+        state = language_group_state(codes, limit=limit)
+        return _reply(mode, state, notice, page_error="too_many")
+
+    def _question(update: LanguageUpdate) -> LanguageUpdate:
+        # 貼り付け全体は保存しない。翻訳オンオフも変えない。
+        return _reply(update.mode, update.state, update.reply, page_error=update.page_error)
+
+    def _blocked(update: LanguageUpdate) -> bool:
+        return update.action != "save" or bool(update.page_error)
+
+    def _commit_pending() -> LanguageUpdate | None:
+        nonlocal codes, pending
+        if not pending:
+            return None
+        requested = list(pending)
+        pending = []
+        _remember(requested)
+        projected = _project("add", codes, requested, ())
+        if exceeds_language_limit(projected, limit=limit):
+            return _over_limit(projected, requested, "add")
+        codes = projected
+        return None
+
+    for step in steps:
+        kind = getattr(step, "kind", "")
+        languages = tuple(getattr(step, "languages", ()) or ())
+        _remember(languages)
+        if kind in {"unsupported", "noise", "opaque"}:
+            continue
+        if kind == "reset":
+            codes = []
+            pending = []
+            replacing = True
+            patched = True
+            continue
+        if kind == "list":
+            if replacing:
+                projected = _project("add", codes, languages, ())
+                if exceeds_language_limit(projected, limit=limit):
+                    return _over_limit(projected, languages, "replace")
+                codes = projected
+            else:
+                pending.extend(languages)
+            continue
+        if kind == "set":
+            pending = []
+            replacing = True
+            patched = True
+            projected = _project("replace", [], languages, ())
+            if exceeds_language_limit(projected, limit=limit):
+                return _over_limit(projected, languages, "replace")
+            codes = projected
+            continue
+        if kind == "add":
+            patched = True
+            if replacing:
+                projected = _project("add", codes, languages, ())
+                if exceeds_language_limit(projected, limit=limit):
+                    return _over_limit(projected, languages, "replace")
+                codes = projected
+                continue
+            problem = _commit_pending()
+            if problem is not None:
+                return problem
+            projected = _project("add", codes, languages, ())
+            if exceeds_language_limit(projected, limit=limit):
+                return _over_limit(projected, languages, "add")
+            codes = projected
+            continue
+        if kind == "remove":
+            patched = True
+            if not replacing:
+                problem = _commit_pending()
+                if problem is not None:
+                    return problem
+            update = decide_language_update(
+                mode="remove",
+                current=[(code, names.get(code, "")) for code in codes],
+                requested=languages,
+                limit=limit,
+                family=family,
+                bot_name=bot_name,
+            )
+            if _blocked(update):
+                return _question(update)
+            codes = [code for code, _name in update.languages]
+            continue
+        if kind == "swap":
+            patched = True
+            if not replacing:
+                problem = _commit_pending()
+                if problem is not None:
+                    return problem
+            update = decide_language_update(
+                mode="swap",
+                current=[(code, names.get(code, "")) for code in codes],
+                requested=languages,
+                limit=limit,
+                family=family,
+                kind="languages",
+                swap_from=getattr(step, "swap_from", ""),
+                swap_to=getattr(step, "swap_to", ""),
+                bot_name=bot_name,
+            )
+            if _blocked(update):
+                return _question(update)
+            codes = [code for code, _name in update.languages]
+            continue
+
+    if pending and not replacing:
+        if patched:
+            problem = _commit_pending()
+            if problem is not None:
+                return problem
+        else:
+            projected = _project("replace", [], pending, ())
+            if exceeds_language_limit(projected, limit=limit):
+                return _over_limit(projected, pending, "replace")
+    return None
+
+
 def _reply(
     mode: str,
     state: str,

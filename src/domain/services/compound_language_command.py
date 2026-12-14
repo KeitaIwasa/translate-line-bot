@@ -199,6 +199,7 @@ class CompoundCommand:
     languages: tuple[tuple[str, str], ...] = ()
     remove: tuple[str, ...] = ()
     unsupported: tuple[str, ...] = ()
+    steps: tuple["_Step", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -675,18 +676,23 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
             sets = [tuple(pending)]
 
     unique_unsupported = tuple(dict.fromkeys(name for name in unsupported if name))
+    kept = tuple(steps)
+
+    def _done(**kwargs) -> CompoundCommand:
+        return CompoundCommand(steps=kept, **kwargs)
+
     if replacing:
         languages = _union(sets)
         if not languages:
             return CompoundCommand(action="ask", unsupported=unique_unsupported)
-        return CompoundCommand(
+        return _done(
             action="apply",
             mode="replace",
             languages=languages,
             unsupported=unique_unsupported,
         )
     if add_pairs and remove_codes:
-        return CompoundCommand(
+        return _done(
             action="apply",
             mode="add_remove",
             languages=tuple(add_pairs.values()),
@@ -694,14 +700,14 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
             unsupported=unique_unsupported,
         )
     if add_pairs:
-        return CompoundCommand(
+        return _done(
             action="apply",
             mode="add",
             languages=tuple(add_pairs.values()),
             unsupported=unique_unsupported,
         )
     if remove_codes:
-        return CompoundCommand(
+        return _done(
             action="apply",
             mode="remove",
             languages=tuple((code, "") for code in remove_codes),

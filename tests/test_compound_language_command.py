@@ -301,6 +301,43 @@ def test_unregistered_instruction_language_translates_the_one_line_prompt():
     assert "[vi]send one line" in (line.last_text or "")
 
 
+def test_swap_of_an_unset_language_asks_and_saves_nothing():
+    """入れ替え元がまだ無い手順は、あとの追加も保存しない。"""
+
+    text = "1. 韓国語をタイ語に変えて\n2. 英語を追加して"
+    repo, reply, _line = _apply(text, initial=("ja", "en"))
+    assert repo.languages == ["ja", "en"]
+    assert repo.replace_called is False
+    assert repo.apply_called is False
+    assert "th" not in repo.languages
+    assert "どちらを外して" in reply
+    assert "日本語" in reply
+    assert "英語" in reply
+
+    english = "1. change Korean to Thai\n2. Add English"
+    repo, reply, _line = _apply(english, initial=("ja", "en"))
+    assert repo.languages == ["ja", "en"]
+    assert "Which language should I replace" in reply
+
+
+def test_swap_source_can_come_from_an_earlier_step():
+    """前の手順で足した言語は、次の入れ替えの元になれる。元の日本語と英語は残る。"""
+
+    text = "1. 韓国語を追加して\n2. 韓国語をタイ語に変えて"
+    repo, _reply, _line = _apply(text, initial=("ja", "en"))
+    assert repo.languages == ["ja", "en", "th"]
+
+
+def test_remove_of_an_unset_language_in_steps_asks_and_saves_nothing():
+    text = "1. フランス語を外して\n2. タイ語を追加して"
+    repo, reply, _line = _apply(text, initial=("ja", "en"))
+    assert repo.languages == ["ja", "en"]
+    assert repo.replace_called is False
+    assert repo.apply_called is False
+    assert "フランス語" in reply
+    assert "設定されていない" in reply
+
+
 def test_swap_steps_keep_direction_and_do_not_drop_other_languages():
     text = "1. 韓国語をタイ語に変えて\n2. 英語を追加して"
     command = read_compound_command(text)
@@ -346,8 +383,6 @@ def test_unmentioned_language_is_kept_unless_a_step_replaces():
         "1. タイ語を外して韓国語を追加して\n2. フランス語を追加して",
         "1. 韓国語を追加してタイ語を外して\n2. フランス語を追加して",
         "1. Add Thai and remove Korean\n2. Add French",
-        "1. 韓国語をタイ語に変えて\n2. フランス語を追加して",
-        "1. change Korean to Thai and add English\n2. Add French",
         "1. 去掉泰语\n2. 添加韩语",
         "タイ語を追加して\n韓国語を外して",
     )
@@ -355,6 +390,16 @@ def test_unmentioned_language_is_kept_unless_a_step_replaces():
         repo, _reply, _line = _apply(text, initial=initial, confirm=True)
         assert sentinel in repo.languages, text
         assert "ja" in repo.languages, text
+
+    # 入れ替え先が既にあるときは、1行と同じく保存しない。無関係な言語も残る
+    for text in (
+        "1. 韓国語をタイ語に変えて\n2. フランス語を追加して",
+        "1. change Korean to Thai and add English\n2. Add French",
+    ):
+        repo, reply, _line = _apply(text, initial=initial)
+        assert repo.languages == list(initial), text
+        assert repo.replace_called is False
+        assert "French" not in reply and "フランス語を足して" not in reply
 
     replacements = (
         "1. リセット\n2. 英語と日本語にして",

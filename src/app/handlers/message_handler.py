@@ -118,7 +118,12 @@ from ...domain.services.language_mention import (
     unsupported_prompt,
 )
 from ...domain.services.language_settings_service import LanguageSettingsService
-from ...domain.services.language_update import LanguageUpdate, decide_language_update, language_group_state
+from ...domain.services.language_update import (
+    LanguageUpdate,
+    decide_language_update,
+    language_group_state,
+    preview_compound_steps,
+)
 from ...domain.services.private_chat_support_service import PrivateChatSupportService
 from ...domain.services.plan_policy import (
     FREE_PLAN,
@@ -1749,6 +1754,25 @@ class MessageHandler:
                     instruction_lang=decision.instruction_language,
                 )
             limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
+            problem = preview_compound_steps(
+                compound.steps,
+                current=self._current_language_pairs(event.group_id),
+                limit=limit,
+                family=family,
+                bot_name=self._bot_mention_name,
+            )
+            if problem is not None:
+                return self._dispatch_language_update(
+                    event,
+                    problem,
+                    family,
+                    compound.unsupported,
+                    source="settings",
+                    instruction_lang=decision.instruction_language,
+                    command_trace=command_trace,
+                    command_text=text,
+                    limit=limit,
+                )
             update = decide_language_update(
                 mode=compound.mode,
                 current=self._current_language_pairs(event.group_id),
