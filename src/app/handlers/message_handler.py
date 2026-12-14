@@ -79,10 +79,12 @@ from ...domain.services.destructive_language_confirm import (
     build_postback,
     confirmation_card,
     confirmation_family,
+    confirmation_unavailable_text,
     consume_confirmation,
     current_unix_time,
     is_destructive_language_update,
     issue_confirmation_id,
+    localize_notice,
     spec_from_update,
 )
 from ...domain.services.explicit_language_reset import allows_language_reset, is_explicit_language_reset
@@ -1788,6 +1790,14 @@ class MessageHandler:
                 instruction_lang=instruction_lang,
             )
         issued = issue_confirmation_id(self._repo, group_id)
+        if not issued:
+            notice = localize_notice(
+                confirmation_unavailable_text(family),
+                confirmation_family("", family),
+                self._group_copy_translate(),
+            )
+            self._reply_text(event, notice, command_trace=command_trace)
+            return True
         exp = current_unix_time() + CONFIRM_TTL_SECONDS
         confirm_data = build_postback(spec, group_id=group_id, issued_id=issued, action="ok", exp=exp)
         cancel_data = build_postback(spec, group_id=group_id, issued_id=issued, action="cancel", exp=exp)

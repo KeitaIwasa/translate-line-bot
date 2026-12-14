@@ -162,22 +162,22 @@ def button_labels(family: str) -> tuple[str, str]:
 
 
 def issue_confirmation_id(repo, group_id: str) -> str:
-    """DB の確認世代があればそれを ID にする。無ければこのプロセス内の ID。"""
+    """確認 ID。DB で確定するリポジトリは DB の世代だけを返す。失敗時は空。"""
 
-    recorder = getattr(repo, "record_language_prompt", None)
-    stamp = None
-    if callable(recorder):
-        try:
-            stamp = recorder(group_id)
-        except Exception:  # pylint: disable=broad-except
-            logger.debug("Failed to record destructive confirmation", exc_info=True)
-            stamp = None
-    if isinstance(stamp, str) and stamp:
-        return stamp
+    if _db_confirmation_store(repo):
+        # プロセス内 ID は確定側から見えない。残っていると次のキャンセルを拒む
+        _clear_memory_claim(repo)
+        return _recorded_confirmation_id(repo, group_id)
     issued = secrets.token_hex(8)
     setattr(repo, "_destructive_issued", issued)
     setattr(repo, "_destructive_used", False)
     return issued
+
+
+def confirmation_unavailable_text(family: str) -> str:
+    """確認を記録できなかったとき。固定訳が無ければ英語原文。"""
+
+    return _UNAVAILABLE[_fixed_family(family)]
 
 
 def commit_confirmed_change(repo, group_id: str, issued_id: str, spec: DestructiveSpec) -> str:
@@ -209,6 +209,33 @@ def commit_confirmed_change(repo, group_id: str, issued_id: str, spec: Destructi
     return "applied"
 
 
+def _db_confirmation_store(repo) -> bool:
+    """確定が DB のトランザクションなら、発行もキャンセルも同じ DB を使う。"""
+
+    return callable(getattr(repo, "try_apply_destructive_change", None))
+
+
+def _recorded_confirmation_id(repo, group_id: str) -> str:
+    recorder = getattr(repo, "record_language_prompt", None)
+    if not callable(recorder):
+        return ""
+    try:
+        stamp = recorder(group_id)
+    except Exception:  # pylint: disable=broad-except
+        logger.debug("Failed to record destructive confirmation", exc_info=True)
+        return ""
+    if isinstance(stamp, str) and stamp:
+        return stamp
+    return ""
+
+
+def _clear_memory_claim(repo) -> None:
+    if hasattr(repo, "_destructive_issued"):
+        delattr(repo, "_destructive_issued")
+    if hasattr(repo, "_destructive_used"):
+        delattr(repo, "_destructive_used")
+
+
 def _release_memory_claim(repo, issued_id: str) -> None:
     """プロセス内 ID の消費を戻す。DB の確認はトランザクションのロールバックに任せる。"""
 
@@ -220,7 +247,8 @@ def _release_memory_claim(repo, issued_id: str) -> None:
 def consume_confirmation(repo, group_id: str, issued_id: str) -> str:
     """applied / duplicate / stale。applied のときだけ続けて保存する。"""
 
-    issued = getattr(repo, "_destructive_issued", None)
+    # DB で確定するリポジトリは、プロセス内 ID と比べない
+    issued = None if _db_confirmation_store(repo) else getattr(repo, "_destructive_issued", None)
     if issued:
         status = "applied"
         if issued != issued_id:
@@ -427,8 +455,10 @@ def result_text(
         logger.debug("Failed to read languages after confirmation", exc_info=True)
         codes = list(spec.languages)
     if spec.limit and len([code for code in codes if code]) > spec.limit:
-        labels = [language_label(code, spec.family) for code in codes if code]
-        return selection_prompt(labels, family=spec.family, limit=spec.limit)
+        language = confirmation_family("", spec.family)
+        labels = [language_label(code, _fixed_family(language)) for code in codes if code]
+        prompt = selection_prompt(labels, family=_fixed_family(language), limit=spec.limit)
+        return localize_notice(prompt, language, translate)
     pairs = [(code, "") for code in codes if code]
     return setup_confirmation(pairs, url=url, translate=translate)
 
@@ -620,6 +650,13 @@ _RESET_DONE = {
     "zh": "已重置语言设置。请告诉我你想翻译的语言。",
     "ko": "언어 설정을 초기화했어. 번역하고 싶은 언어를 알려 줘.",
     "th": "รีเซ็ตการตั้งค่าภาษาแล้ว บอกภาษาที่อยากให้แปล",
+}
+_UNAVAILABLE = {
+    "en": "I couldn't save that confirmation. Please send it again.",
+    "ja": "確認を保存できなかったよ。もう一度送ってね。",
+    "zh": "这次确认没能保存。请再发一次。",
+    "ko": "확인을 저장하지 못했어. 다시 보내 줘.",
+    "th": "บันทึกการยืนยันไม่สำเร็จ ส่งอีกครั้งนะ",
 }
 _CANCELLED = {
     "en": "Cancelled. Language settings were not changed.",

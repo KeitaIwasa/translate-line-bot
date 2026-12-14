@@ -4,10 +4,12 @@ import pytest
 
 from src.domain import models
 from src.domain.services.destructive_language_confirm import (
+    DestructiveSpec,
     button_labels,
     confirmation_family,
     current_unix_time,
     localize_confirmation_copy,
+    result_text,
 )
 from src.app.handlers.postback_handler import PostbackHandler
 from tests.destructive_confirm_support import accept_destructive, destructive_postbacks
@@ -248,6 +250,96 @@ def test_overlong_translated_buttons_fall_back_to_english():
     assert "clear every translation language" in body
     assert confirm == "Confirm"
     assert cancel == "Cancel"
+
+
+class _DbConfirmRepo(_ClearingRepo):
+    """確定は DB トランザクション。記録に失敗したらカードを出さない。"""
+
+    def __init__(self):
+        super().__init__(initial=["ja", "en", "th"])
+        self.record_error: BaseException | None = RuntimeError("db down")
+        self.stamp = "2026-12-14T02:33:00.000000+00:00"
+        self.cancelled: list[str] = []
+
+    def record_language_prompt(self, _group_id):
+        if self.record_error:
+            raise self.record_error
+        return self.stamp
+
+    def try_apply_destructive_change(self, *_args, **_kwargs):
+        raise AssertionError("unrecorded confirmation must not be applied")
+
+    def try_cancel_language_prompt(self, _group_id, issued_at=None):
+        self.cancelled.append(issued_at)
+        if issued_at == self.stamp:
+            return models.LanguagePromptResult(status="applied")
+        return models.LanguagePromptResult(status="stale")
+
+
+def test_db_record_failure_does_not_issue_a_memory_confirmation():
+    line = RecordingLineClient()
+    repo = _DbConfirmRepo()
+    handler = _handler(repo, line)
+    text = "リセット"
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision(), text) is True
+    assert destructive_postbacks(line) == []
+    assert repo.languages == ["ja", "en", "th"]
+    assert "確認を保存できなかったよ" in (line.last_text or "")
+    assert getattr(repo, "_destructive_issued", None) is None
+
+    repo.record_error = None
+    setattr(repo, "_destructive_issued", "stale-memory")
+    setattr(repo, "_destructive_used", False)
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision(), text) is True
+    assert getattr(repo, "_destructive_issued", None) is None
+    assert _labels(line) == ["確定", "キャンセル"]
+    accept_destructive(line, repo, group_id="G", action="cancel")
+    assert repo.cancelled == [repo.stamp]
+    assert "キャンセルしたよ" in (line.last_text or "")
+
+
+def test_unfixed_language_translates_the_retry_message():
+    line = RecordingLineClient()
+    repo = _DbConfirmRepo()
+    handler = _handler(repo, line)
+    translator = _MarkingTranslator()
+    handler._interface_translation = translator
+    text = "Efface toutes les langues"
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision("fr"), text) is True
+    assert destructive_postbacks(line) == []
+    assert "<fr>" in (line.last_text or "")
+    assert "I couldn't save that confirmation" in (line.last_text or "")
+
+
+def test_over_limit_reselection_is_translated():
+    class _Languages:
+        def fetch_group_languages(self, _group_id):
+            return ["ja", "en", "th", "fr"]
+
+    calls = []
+
+    def translate(text, targets):
+        calls.append(targets[0])
+        return [models.TranslationResult(lang=targets[0], text=f"<{targets[0]}>{text}")]
+
+    french = result_text(
+        _Languages(),
+        "G",
+        DestructiveSpec(op="rm", remove=("vi",), family="fr", limit=2),
+        translate=translate,
+    )
+    assert calls == ["fr"]
+    assert french.startswith("<fr>")
+    assert "You can set up to 2" in french
+
+    japanese = result_text(
+        _Languages(),
+        "G",
+        DestructiveSpec(op="rm", remove=("vi",), family="ja", limit=2),
+        translate=translate,
+    )
+    assert "最大2つまで" in japanese
+    assert calls == ["fr"]
 
 
 def test_add_only_still_saves_without_confirmation():
