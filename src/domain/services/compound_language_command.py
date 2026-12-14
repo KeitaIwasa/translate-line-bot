@@ -89,7 +89,8 @@ _LINE_PREFIX = re.compile(
     r"^(?:[-*•・]\s*)?(?:step\s*)?(?:\d{1,2}[\.\)）、:]\s*)",
     re.IGNORECASE,
 )
-# 手順1行の中の役割。置換になるのは、役割が置換だけ、または役割が無い列挙のときだけ
+# 手順1行の中の役割。全体の置換になるのは、置換の動詞がある行と番号付きの行だけ。
+# 動詞も番号も無い言語名は、改行された一覧として1つにまとめる。
 _ROLE_PATTERNS = (
     (
         "swap",
@@ -173,7 +174,7 @@ class CompoundCommand:
 
 @dataclass(frozen=True)
 class _Step:
-    kind: str  # noise | opaque | unsafe | reset | set | add | remove | swap | unsupported
+    kind: str  # noise | opaque | unsafe | reset | set | list | add | remove | swap | unsupported
     languages: tuple[tuple[str, str], ...] = ()
     unsupported: tuple[str, ...] = ()
     text: str = ""
@@ -188,8 +189,8 @@ def read_compound_command(text: str) -> CompoundCommand | None:
     if not raw or not _looks_compound(raw):
         return None
     steps: list[_Step] = []
-    for line in _split_steps(raw):
-        steps.extend(_classify(_clean_line(line)))
+    for line, numbered in _iter_steps(raw):
+        steps.extend(_classify(_clean_line(line), numbered=numbered))
     commands = [step for step in steps if step.kind not in {"noise"}]
     if any(step.kind == "unsafe" for step in commands):
         return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
@@ -212,9 +213,11 @@ def _looks_compound(text: str) -> bool:
     if _PREAMBLE.search(text) and len(lines) >= 2:
         return True
     command_lines = 0
-    command_kinds = {"reset", "set", "add", "remove", "unsupported", "swap", "unsafe"}
-    for line in lines:
-        kinds = {step.kind for step in _classify(_clean_line(line))}
+    command_kinds = {"reset", "set", "list", "add", "remove", "unsupported", "swap", "unsafe"}
+    for line, numbered in _iter_steps(text):
+        if not line.strip():
+            continue
+        kinds = {step.kind for step in _classify(_clean_line(line), numbered=numbered)}
         if kinds & command_kinds:
             command_lines += 1
     return command_lines >= 2
@@ -229,17 +232,17 @@ def _looks_pasted(text: str) -> bool:
     return bool(_PREAMBLE.search(text) and len(lines) >= 2)
 
 
-def _split_steps(text: str) -> list[str]:
-    chunks: list[str] = []
+def _iter_steps(text: str):
+    """行と、番号や箇条書きで区切られているかを返す。印の無い言語名は1つの列挙。"""
+
     for line in text.splitlines():
         marks = list(_NUMBER_MARK.finditer(line))
         if len(marks) >= 2:
             for index, mark in enumerate(marks):
                 end = marks[index + 1].start() if index + 1 < len(marks) else len(line)
-                chunks.append(line[mark.end() : end])
+                yield line[mark.end() : end], True
             continue
-        chunks.append(line)
-    return chunks
+        yield line, bool(_LINE_PREFIX.match(line.strip()))
 
 
 def _clean_line(line: str) -> str:
@@ -248,7 +251,7 @@ def _clean_line(line: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" \t\"'「」『』")
 
 
-def _classify(line: str) -> list[_Step]:  # pylint: disable=too-many-return-statements,too-many-branches
+def _classify(line: str, *, numbered: bool = False) -> list[_Step]:  # pylint: disable=too-many-return-statements,too-many-branches
     if not line:
         return [_Step("noise")]
     if _is_preamble(line) and not _languages_in(line):
@@ -288,9 +291,12 @@ def _classify(line: str) -> list[_Step]:  # pylint: disable=too-many-return-stat
         elif roles and roles[0][2] == "swap":
             # 入れ替えの動詞があるのに向きが取れない。列挙としての置換にはしない
             kind = "unsafe"
-        else:
-            # 役割が無いか、置換の動詞だけ。このときだけ全体の置換
+        elif (roles and roles[0][2] == "set") or numbered:
+            # 置換の動詞、または番号付きの手順。このときだけ行単位の置換
             kind = "set"
+        else:
+            # 言語名だけの行。改行で分かれていても、最後の行へ畳まない
+            kind = "list"
         return [_Step(kind, languages=parsed.languages, unsupported=parsed.unsupported, text=line)]
     if parsed.kind == "unsupported" and parsed.unsupported:
         return [_Step("unsupported", unsupported=parsed.unsupported, text=line)]
@@ -496,7 +502,12 @@ def _union(groups: list[tuple[tuple[str, str], ...]]) -> tuple[tuple[str, str], 
 def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements,too-many-locals
     steps: list[_Step],
 ) -> CompoundCommand | None:
-    """手順は入力順に畳む。置換はそれまでの集合を捨て、後の削除は先の追加を取り消す。"""
+    """手順は入力順に畳む。置換はそれまでの集合を捨て、後の削除は先の追加を取り消す。
+
+    動詞も番号も無い言語名は1つの列挙にする。列挙だけのときはその集合へ置換し、
+    追加や削除と混ざるときはその操作に含める。明示的な置換やリセットは、
+    それより前の列挙を捨て、後ろの列挙は置換後の集合に足す。
+    """
 
     if not steps:
         return None
@@ -505,6 +516,7 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
     sets: list[tuple[tuple[str, str], ...]] = []
     add_pairs: dict[str, tuple[str, str]] = {}
     remove_codes: list[str] = []
+    pending: list[tuple[str, str]] = []
     unsupported: list[str] = []
 
     def _drop_from_sets(codes: set[str]) -> None:
@@ -517,21 +529,39 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
         add_pairs.clear()
         remove_codes.clear()
 
+    def _flush_pending() -> None:
+        nonlocal remove_codes
+        for pair in pending:
+            code = pair[0]
+            remove_codes = [item for item in remove_codes if item != code]
+            add_pairs[code] = pair
+        pending.clear()
+
     for step in steps:
         unsupported.extend(step.unsupported)
         if step.kind == "reset":
             replacing = True
             saw_edit = True
             sets = []
+            pending.clear()
             _clear_patch()
             continue
         if step.kind == "unsupported":
+            continue
+        if step.kind == "list":
+            # 言語名だけの行は、前の行を捨てる置換にしない
+            saw_edit = True
+            if replacing:
+                sets.append(step.languages)
+            else:
+                pending.extend(step.languages)
             continue
         if step.kind == "set":
             # 置換は、それまでに足した言語も置き換える
             replacing = True
             saw_edit = True
             sets = [step.languages]
+            pending.clear()
             _clear_patch()
             continue
         if step.kind == "add":
@@ -539,6 +569,7 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
             if replacing:
                 sets.append(step.languages)
             else:
+                _flush_pending()
                 for pair in step.languages:
                     code = pair[0]
                     remove_codes = [item for item in remove_codes if item != code]
@@ -550,6 +581,7 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
             if replacing:
                 _drop_from_sets(set(codes))
             else:
+                _flush_pending()
                 for code in codes:
                     add_pairs.pop(code, None)
                     if code not in remove_codes:
@@ -566,11 +598,19 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
                 _drop_from_sets({step.swap_from})
                 sets.append((destination,))
             else:
+                _flush_pending()
                 add_pairs.pop(step.swap_from, None)
                 if step.swap_from not in remove_codes:
                     remove_codes.append(step.swap_from)
                 remove_codes = [item for item in remove_codes if item != step.swap_to]
                 add_pairs[step.swap_to] = destination
+
+    if pending:
+        if add_pairs or remove_codes:
+            _flush_pending()
+        else:
+            replacing = True
+            sets = [tuple(pending)]
 
     unique_unsupported = tuple(dict.fromkeys(name for name in unsupported if name))
     if replacing:

@@ -380,6 +380,75 @@ def test_a_later_remove_cancels_an_earlier_add():
     assert [code for code, _name in restored.languages] == ["ko"]
 
 
+def test_newline_language_list_is_one_enumeration():
+    """改行だけの言語名は、行ごとの置換にせず1つの集合にする。"""
+
+    for text in (
+        "日本語\n英語",
+        "@KOTORI - AI翻訳 日本語\n英語",
+        "日本語\n英語とタイ語",
+    ):
+        command = read_compound_command(text)
+        assert command is not None, text
+        assert command.action == "apply", text
+        assert command.mode == "replace", text
+
+    pair = read_compound_command("日本語\n英語")
+    assert [code for code, _name in pair.languages] == ["ja", "en"]
+    mentioned = read_compound_command("@KOTORI - AI翻訳 日本語\n英語")
+    assert [code for code, _name in mentioned.languages] == ["ja", "en"]
+    three = read_compound_command("日本語\n英語とタイ語")
+    assert [code for code, _name in three.languages] == ["ja", "en", "th"]
+
+    repo, _reply = _apply("日本語\n英語", initial=("th", "ko"), confirm=True)
+    assert repo.languages == ["ja", "en"]
+    repo, _reply = _apply("日本語\n英語とタイ語", initial=("ko",), confirm=True)
+    assert repo.languages == ["ja", "en", "th"]
+    repo, _reply = _apply("@KOTORI - AI翻訳 日本語\n英語", initial=("th",), confirm=True)
+    assert repo.languages == ["ja", "en"]
+
+
+def test_bare_lines_join_an_explicit_operation_instead_of_replacing_per_line():
+    """言語名だけの行は、明示的な追加・削除・置換と混ぜても最後の行だけにしない。"""
+
+    added = read_compound_command("日本語\n英語を追加して")
+    assert added is not None
+    assert added.mode == "add"
+    assert [code for code, _name in added.languages] == ["ja", "en"]
+    repo, _reply = _apply("日本語\n英語を追加して", initial=("th",))
+    assert repo.languages == ["th", "ja", "en"]
+
+    added_after = read_compound_command("英語を追加して\n日本語")
+    assert added_after is not None
+    assert added_after.mode == "add"
+    assert [code for code, _name in added_after.languages] == ["en", "ja"]
+
+    removed = read_compound_command("日本語\nタイ語を外して")
+    assert removed is not None
+    assert removed.mode == "add_remove"
+    assert [code for code, _name in removed.languages] == ["ja"]
+    assert removed.remove == ("th",)
+    repo, _reply = _apply("日本語\nタイ語を外して", initial=("ja", "en", "th"), confirm=True)
+    assert repo.languages == ["ja", "en"]
+
+    # 置換のあとの言語名は、その集合に足す。前の列挙は、あとの明示的な置換が捨てる
+    kept = read_compound_command("英語と日本語にして\nフランス語")
+    assert kept is not None
+    assert kept.mode == "replace"
+    assert [code for code, _name in kept.languages] == ["en", "ja", "fr"]
+    replaced = read_compound_command("フランス語\n英語と日本語にして")
+    assert replaced is not None
+    assert replaced.mode == "replace"
+    assert [code for code, _name in replaced.languages] == ["en", "ja"]
+
+
+def test_numbered_language_lines_stay_sequential_steps():
+    command = read_compound_command("1. 日本語\n2. 英語")
+    assert command is not None
+    assert command.mode == "replace"
+    assert [code for code, _name in command.languages] == ["en"]
+
+
 def test_one_line_language_commands_still_update_without_a_reset():
     repo, _reply = _apply("英語と日本語にして", initial=("th", "ko"), confirm=True)
     assert repo.reset_called is False
