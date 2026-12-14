@@ -15,6 +15,24 @@ def _build_agent(tmp_path):
     )
 
 
+def test_support_prompt_asks_for_one_copyable_command():
+    """個人チャットの案内は、番号付きの前置きではなく1行のコマンドにする。"""
+
+    from pathlib import Path
+
+    prompt = Path("src/app/prompts/kotori_support_prompt.txt").read_text(encoding="utf-8")
+    assert "1メッセージにつき1行" in prompt
+    assert "メンションして次を送ってください" in prompt
+    assert "番号付きの手順と箇条書きは、1項目を1行にすること" not in prompt
+    assert "@KOTORI - AI翻訳 日本語と英語にして" in prompt
+    assert "@KOTORI - AI翻訳 English and Japanese" in prompt
+    assert "ボット名や @KOTORI は付けない" not in prompt
+    assert "英语和日语" in prompt
+    assert "영어랑 일본어" in prompt
+    assert "อังกฤษกับญี่ปุ่น" in prompt
+    assert "@KOTORI - AI翻訳 言語をリセットして` と送信し、案内に従って再設定" not in prompt
+
+
 def test_respond_passes_masked_history_text_as_string(tmp_path):
     agent = _build_agent(tmp_path)
     captured_history = []

@@ -33,11 +33,13 @@ class LanguageSettingsService:
         preference_analyzer: LanguagePreferencePort,
         interface_translation: InterfaceTranslationService,
         max_group_languages: int,
+        bot_mention_name: str = "",
     ) -> None:
         self._repo = repo
         self._pref = preference_analyzer
         self._interface_translation = interface_translation
         self._max_group_languages = max_group_languages
+        self._bot_mention_name = bot_mention_name
 
     def propose(self, event: models.MessageEvent, *, max_languages: int | None = None) -> models.ReplyBundle | None:
         limit = self._resolved_limit(max_languages)
@@ -53,7 +55,7 @@ class LanguageSettingsService:
         if result is None:
             family = reply_family(event.text or "", ())
             return models.ReplyBundle(
-                texts=[enrollment_prompt(family)],
+                texts=[enrollment_prompt(family, self._bot_mention_name)],
                 notice_kind="read_empty",
             )
 
@@ -92,7 +94,7 @@ class LanguageSettingsService:
         # 片側だけでは双方向に訳せない。確認ボタンで止まらず、もう一方を聞く
         if len(limited_supported) == 1:
             label = limited_supported[0].name or limited_supported[0].code
-            ask = need_both_languages_prompt([label], family=family)
+            ask = need_both_languages_prompt([label], family=family, bot_name=self._bot_mention_name)
             if messages:
                 messages.append({"type": "text", "text": ask})
                 return models.ReplyBundle(messages=messages)
@@ -125,7 +127,7 @@ class LanguageSettingsService:
             self._abandon_unsendable_prompt(event.group_id, stamp)
             family = ui_family(result.primary_language)
             return models.ReplyBundle(
-                texts=[enrollment_prompt(family)],
+                texts=[enrollment_prompt(family, self._bot_mention_name)],
                 notice_kind="read_empty",
             )
 
@@ -179,6 +181,7 @@ class LanguageSettingsService:
             notice = stale_confirmation_notice(
                 self._saved_language_codes(group_id, primary_language),
                 translate=self._interface_translate(),
+                lang=primary_language,
             )
             return models.ReplyBundle(texts=[notice], notice_kind="stale")
         if not completed:
@@ -188,7 +191,12 @@ class LanguageSettingsService:
         # ボタンに入っていた completion_text は使わない。言語ごとに一度ずつ出す。
         # リンクは呼び出し側が今発行したトークン。
         del completion_text
-        text = setup_confirmation(tuples, url=settings_url or "", translate=self._interface_translate())
+        text = setup_confirmation(
+            tuples,
+            url=settings_url or "",
+            translate=self._interface_translate(),
+            lang=primary_language,
+        )
         return models.ReplyBundle(texts=[text])
 
     def cancel(

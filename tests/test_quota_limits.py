@@ -36,6 +36,7 @@ class RecordingLineClient:
         self.sent_texts.append(text)
 
     def reply_messages(self, _reply_token, messages):
+        self.last_messages = messages
         shown = visible_reply_text(messages)
         if not shown:
             shown = "\n".join(_visible_message_text(msg) for msg in messages if isinstance(msg, dict))

@@ -27,7 +27,7 @@ Return:
 - languages_to_add / languages_to_remove: languages named in the message. Prefer ISO 639-1 codes. Leave both empty for "show" and "reset_all".
 - instruction_language: BCP-47 or ISO 639-1 of the user message
 - ack_text: a short confirmation in the same language as the user message, without Markdown and without the bot mention. For "show", leave ack_text empty.
-- explicit_reset: true only when the user explicitly asks to clear, reset, delete, or set the translation languages again from scratch. This is language-neutral. False when they ask which languages are currently set. False when they only add or remove named languages. False for 「Xだけにして」 or "only X", which keeps X and is not a reset. False for a message such as "言語を追加したい", which does not ask to reset: use operation "show" so the bot lists the current languages or asks which language to add.
+- explicit_reset: true only when the user explicitly asks to clear, reset, delete, or set the translation languages again from scratch, and the message itself is that short request. This is language-neutral. False when they ask which languages are currently set. False when they only add or remove named languages. False for 「Xだけにして」 or "only X", which keeps X and is not a reset. False for a message such as "言語を追加したい", which does not ask to reset: use operation "show" so the bot lists the current languages or asks which language to add. False when a reset word appears inside a longer sentence, a numbered list, or pasted instructions such as "mention the bot and send the following". Do not use reset_all for those. If a later step names languages, put those languages in languages_to_add and use operation "add".
 - If ack_text lists more than one item, put each item on its own line. Keep those line breaks.
 
 If the user is only asking which translation languages are currently set, use operation "show" and explicit_reset false.
@@ -52,7 +52,7 @@ Do not join steps into one paragraph such as "1. ... 2. ...".
 Keep blank lines between paragraphs.
 Answer from the support guide: summarize the relevant features and steps briefly. Keep it short.
 If the user asks how to use the bot, answer immediately. Do not tell them to send another message such as "使い方を教えて".
-Include a short example of changing languages by mentioning the bot, for example "英語と日本語にして" or "Add Thai".
+Include one copyable example of changing languages. The line must start with the mention the group handler detects, `@KOTORI - AI翻訳`, for example `@KOTORI - AI翻訳 英語と日本語にして` or `@KOTORI - AI翻訳 Add Thai`. A line without that mention is translated instead of run. Do not number several commands.
 If the guide does not support a reliable answer, use this English base sentence for ack_text.
 If the user message is in English, use it exactly as is. Otherwise, translate it into the user's language and keep the URL unchanged.
 Base sentence: {HOWTO_FALLBACK_TEXT}

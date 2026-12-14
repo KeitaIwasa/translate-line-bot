@@ -196,8 +196,7 @@ def test_settings_menu_label_without_languages_does_not_dead_end():
 
     reply = handler._line.last_text or ""
     assert "まだ設定されていません" in reply
-    assert "メンションして" in reply
-    assert "英語と日本語にして" in reply
+    assert "@KOTORI 英語と日本語にして" in reply
 
 
 def test_howto_answers_immediately_with_mention_examples():
@@ -211,8 +210,7 @@ def test_howto_answers_immediately_with_mention_examples():
 
     reply = handler._line.last_text or ""
     assert "使い方を教えてと送って" not in reply
-    assert "メンションして" in reply
-    assert "タイ語を追加して" in reply
+    assert "@KOTORI タイ語を追加して" in reply
     assert "グループにメッセージを送ると" in reply
     assert router.calls == 0
     assert repo.enabled == []
@@ -258,7 +256,7 @@ def test_completion_names_the_resulting_languages():
     assert repo.languages == ["en", "ja"]
     reply = handler._line.last_text or ""
     assert "英語・日本語になったよ" in reply
-    assert "English and Japanese have been set as the translation languages." in reply
+    assert "have been set" not in reply
 
 
 def test_what_languages_do_you_know_returns_the_catalog():
@@ -320,13 +318,17 @@ def test_mixed_emoji_and_languages_still_parse():
     handler = _handler(repo, _Router(_reset_decision()))
 
     handler._handle_command(_event("😀 日本語とEnglish"), "😀 日本語とEnglish")
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(handler._line, repo, group_id="G")
 
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en"]
-    # ラテン文字が過半数なので、完了文は英語の固定文
+    # 日本語が読めるので、完了文は日本語だけ
     reply = handler._line.last_text or ""
-    assert "Japanese" in reply
-    assert "English" in reply
+    assert "日本語" in reply
+    assert "英語" in reply
+    assert "Japanese" not in reply
 
 
 @pytest.mark.parametrize("code,english", list(LANGUAGE_CATALOG))
@@ -385,6 +387,9 @@ def test_delete_all_languages_resets_instead_of_showing_the_picker():
     text = "すべての言語を削除"
 
     handler._handle_language_settings(_event(text), decision, text)
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(handler._line, repo, group_id="G")
 
     assert repo.reset_called is True
     assert repo.languages == []

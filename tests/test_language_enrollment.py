@@ -526,7 +526,8 @@ def test_language_settings_ack_without_static_text_uses_translation_path():
     assert translation.texts == []
     reply = line.last_text or ""
     assert "Japanese and French have been set as the translation languages." in reply
-    assert "日本語" in reply and "フランス語" in reply
+    assert "日本語" not in reply
+    assert "フランス語" not in reply
     assert "fr" in repo.languages
 
 
@@ -716,11 +717,14 @@ def test_reset_all_with_several_languages_sets_exactly_that_list():
     )
 
     assert handler._handle_language_settings(_settings_event("@bot 英語と日本語だけにして"), decision, "英語と日本語だけにして") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == ["en", "ja"]
     assert repo.translation_enabled is True
     reply = line.last_text or ""
-    assert "English and Japanese have been set as the translation languages." in reply
     assert "英語・日本語になったよ" in reply
+    assert "have been set" not in reply
     assert "reset" not in reply.lower()
 
 
@@ -763,9 +767,12 @@ def test_plain_reset_all_still_clears_languages_and_stops_translation():
     )
 
     assert handler._handle_language_settings(_settings_event("@bot 言語設定をリセットして"), decision, "言語設定をリセットして") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == []
     assert repo.translation_enabled is False
-    assert "have been reset" in (line.last_text or "")
+    assert "リセットしたよ" in (line.last_text or "")
 
 
 def test_language_settings_static_ack_is_not_translated_again():
@@ -919,8 +926,8 @@ def test_postback_sends_multilingual_completion():
     assert line.last is not None
     # ja/zh/ko/th は固定文。翻訳は表が無い言語だけ
     assert "English, Japanese, and Thai have been set as the translation languages." in line.last
-    assert "英語・日本語・タイ語になったよ" in line.last
-    assert "ตั้งเป็น" in line.last
+    assert "なったよ" not in line.last
+    assert "ตั้งเป็น" not in line.last
     assert "(ja)" not in line.last
     assert "(th)" not in line.last
 

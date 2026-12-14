@@ -41,6 +41,19 @@ def _event(
     )
 
 
+def test_copyable_language_line_is_a_command_only_with_the_mention():
+    """案内の1行は、テキスト検出が使う @名前 を含むときだけコマンドになる。"""
+
+    from src.domain.services.language_mention import one_line_command_prompt
+
+    handler = _build_handler(bot_name="KOTORI - AI翻訳")
+    prompt = one_line_command_prompt("ja", "KOTORI - AI翻訳")
+    line = "@KOTORI - AI翻訳 英語と日本語にして"
+    assert line in prompt
+    assert handler._extract_command_text(_event(line)) == "英語と日本語にして"
+    assert handler._extract_command_text(_event("英語と日本語にして")) is None
+
+
 def test_command_requires_at_prefix():
     handler = _build_handler()
 
