@@ -419,8 +419,9 @@ def preview_compound_steps(
 ) -> LanguageUpdate | None:
     """手順を今の言語へ順に当てる。通らない手順があれば、1行と同じ断りを返す。
 
-    途中の1言語や、まだ続く追加はここでは拒まない。入れ替え元が無い、
-    削除対象が無い、結果が上限を超える、という時点で全体を止める。
+    途中の削除で一時的に1言語になっても、あとの追加を読む。2言語以上かは
+    手順全体の最終状態で判定する。入れ替え元が無い、削除対象が無い、
+    結果が上限を超える、という時点では全体を止める。
     """
 
     codes = unique_language_codes([code for code, _name in _pairs(current)])
@@ -526,6 +527,10 @@ def preview_compound_steps(
                 family=family,
                 bot_name=bot_name,
             )
+            # 1言語になる削除は、続く追加で戻ることがある。対象の有無はここで見る。
+            if update.page_error == "need_pair":
+                codes = _project("remove", codes, languages, ())
+                continue
             if _blocked(update):
                 return _question(update)
             codes = [code for code, _name in update.languages]

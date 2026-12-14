@@ -301,6 +301,23 @@ def test_unregistered_instruction_language_translates_the_one_line_prompt():
     assert "[vi]send one line" in (line.last_text or "")
 
 
+def test_a_temporary_one_language_gap_still_applies_the_later_add():
+    """途中で1言語になっても、続く追加で2言語に戻るなら保存する。"""
+
+    text = "1. 英語を外して\n2. タイ語を追加して"
+    repo, _reply, _line = _apply(text, initial=("ja", "en"), confirm=True)
+    assert repo.languages == ["ja", "th"]
+
+
+def test_a_final_single_language_after_steps_still_asks():
+    text = "1. 英語を外して\n2. 日本語を外して"
+    repo, reply, _line = _apply(text, initial=("ja", "en"))
+    assert repo.languages == ["ja", "en"]
+    assert repo.replace_called is False
+    assert repo.apply_called is False
+    assert "双方向" in reply
+
+
 def test_swap_of_an_unset_language_asks_and_saves_nothing():
     """入れ替え元がまだ無い手順は、あとの追加も保存しない。"""
 
