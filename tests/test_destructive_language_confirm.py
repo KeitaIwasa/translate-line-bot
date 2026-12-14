@@ -412,8 +412,8 @@ def test_completion_translates_languages_without_fixed_copy():
     _tap(line, repo, data, interface_translation=iface)
 
     assert repo.languages == ["vi", "fr"]
-    assert iface.targets == [["vi", "fr"]]
+    assert iface.targets == []
     reply = line.last_text or ""
-    assert "[vi] done" in reply
-    assert "[fr] done" in reply
+    assert "ベトナム語" in reply
+    assert "フランス語" in reply
     assert "have been set" not in reply

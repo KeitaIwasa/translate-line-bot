@@ -594,6 +594,21 @@ def copyable_command(command: str, bot_name: str = "") -> str:
     return f"@{name} {body}"
 
 
+def speaker_ui_family(text: str = "", instruction_lang: str = "") -> str:
+    """直接の返信に使う言語。ja/zh/ko/th/en 以外は英語。
+
+    文字の判定は確認カードと同じ。固定訳の無い言語は英語に戻す。
+    """
+
+    detected = _detect_reply_family(text or "")
+    if detected in {"ja", "zh", "ko", "th"}:
+        return detected
+    code = (instruction_lang or "").strip().lower().replace("_", "-").split("-", 1)[0]
+    if code in {"ja", "zh", "ko", "th"}:
+        return "en" if detected == "en" else code
+    return "en"
+
+
 def ui_family(code: str) -> str:
     """固定文の言語。ja/zh/ko/th 以外は英語の原文を返し、翻訳は呼び出し側が行う。"""
 
@@ -886,6 +901,25 @@ def settings_page_line(family: str, url: str) -> str:
     return f"{settings_anytime_sentence(family)}\n{url}"
 
 
+def single_language_copy(
+    *,
+    lang: str,
+    english: str,
+    static: dict[str, str],
+    url: str = "",
+    text: str = "",
+) -> str:
+    """話した人の言語だけで案内を出す。リンクは翻訳文の外に一度だけ添える。"""
+
+    family = speaker_ui_family(text, lang)
+    body = (english or "").strip() if family == "en" else (static.get(family) or english or "").strip()
+    if url:
+        note = settings_anytime_sentence(family)
+        body = "\n".join(part for part in (body, note) if part)
+        return f"{body}\n\n{url}" if body else url
+    return body
+
+
 def group_language_copy(
     codes: Sequence[str],
     *,
@@ -924,6 +958,8 @@ def setup_confirmation(
     *,
     url: str = "",
     translate=None,
+    lang: str = "",
+    text: str = "",
 ) -> str:
     """設定できた言語の組を、グループの各言語で一度ずつ言う。
 
@@ -934,6 +970,14 @@ def setup_confirmation(
 
     codes = [code for code, _name in pairs if code]
     static = {family: completion_prompt(pairs, family=family) for family in ("ja", "zh", "ko", "th")}
+    if lang or text:
+        return single_language_copy(
+            lang=lang,
+            text=text,
+            english=completion_prompt(pairs, family="en"),
+            static=static,
+            url=url,
+        )
     return group_language_copy(
         codes,
         english=completion_prompt(pairs, family="en"),
@@ -993,7 +1037,11 @@ def language_quick_replies(family: str, url: str) -> list[dict]:
                 "action": {"type": "uri", "label": labels["open"], "uri": url},
             }
         )
-    for key, data in (("current", "langmenu=current"), ("help", "langmenu=help")):
+    ui = speaker_ui_family("", family)
+    for key, data in (
+        ("current", f"langmenu=current&ui={ui}"),
+        ("help", f"langmenu=help&ui={ui}"),
+    ):
         items.append(
             {
                 "type": "action",
@@ -1126,9 +1174,15 @@ _STALE_CONFIRMATION_STATIC = {
 }
 
 
-def stale_confirmation_notice(codes: Sequence[str], *, translate=None) -> str:
-    """保存より前に出た確認ボタンを押したときの短い断り。"""
+def stale_confirmation_notice(codes: Sequence[str], *, translate=None, lang: str = "") -> str:
+    """保存より前に出た確認ボタンを押したときの短い断り。話者がいればその言語だけ。"""
 
+    if lang:
+        return single_language_copy(
+            lang=lang,
+            english=_STALE_CONFIRMATION_ENGLISH,
+            static=_STALE_CONFIRMATION_STATIC,
+        )
     return texts_for_group_languages(
         codes,
         english=_STALE_CONFIRMATION_ENGLISH,

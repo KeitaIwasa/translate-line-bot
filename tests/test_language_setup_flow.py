@@ -261,8 +261,8 @@ def test_translation_failure_uses_static_text_then_english_once():
 def test_quick_reply_items_fit_line_limits():
     items = language_quick_replies("ja", "https://kotori-ai.com/api/group-languages?st=abc")
     assert items[0]["action"]["type"] == "uri"
-    assert items[1]["action"]["data"] == "langmenu=current"
-    assert items[2]["action"]["data"] == "langmenu=help"
+    assert items[1]["action"]["data"] == "langmenu=current&ui=ja"
+    assert items[2]["action"]["data"] == "langmenu=help&ui=ja"
     for item in items:
         label = item["action"]["label"]
         assert 1 <= len(label) <= 20
@@ -311,8 +311,8 @@ def test_enrollment_saves_a_pair_once_and_includes_a_fresh_link():
     assert repo.languages == ["zh", "ja"]
     assert True in repo.enabled
     reply = line.last_text or ""
-    assert "中文" in reply and "日本語" in reply
-    assert "anytime" in reply.lower() or "いつでも" in reply
+    assert "中文" in reply and "日语" in reply
+    assert "随时" in reply
     assert "設定" in reply
     assert "st=tok1" in reply
     assert line.last_messages is None or line.last_messages[0].get("type") != "template"
@@ -432,7 +432,7 @@ def test_postback_menu_returns_current_languages_for_any_member_tap():
         event_type="postback",
         reply_token="token",
         timestamp=0,
-        data="langmenu=current",
+        data="langmenu=current&ui=ja",
         user_id="another-member",
         group_id="G",
         sender_type="group",

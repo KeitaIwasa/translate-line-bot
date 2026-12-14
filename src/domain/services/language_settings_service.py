@@ -181,6 +181,7 @@ class LanguageSettingsService:
             notice = stale_confirmation_notice(
                 self._saved_language_codes(group_id, primary_language),
                 translate=self._interface_translate(),
+                lang=primary_language,
             )
             return models.ReplyBundle(texts=[notice], notice_kind="stale")
         if not completed:
@@ -190,7 +191,12 @@ class LanguageSettingsService:
         # ボタンに入っていた completion_text は使わない。言語ごとに一度ずつ出す。
         # リンクは呼び出し側が今発行したトークン。
         del completion_text
-        text = setup_confirmation(tuples, url=settings_url or "", translate=self._interface_translate())
+        text = setup_confirmation(
+            tuples,
+            url=settings_url or "",
+            translate=self._interface_translate(),
+            lang=primary_language,
+        )
         return models.ReplyBundle(texts=[text])
 
     def cancel(

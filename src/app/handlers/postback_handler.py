@@ -12,10 +12,10 @@ from ...domain.services.current_languages_question import (
     current_languages_localized_text,
 )
 from ...domain.services.language_mention import (
-    group_language_copy,
+    single_language_copy,
+    speaker_ui_family,
     howto_prompt,
     language_quick_replies,
-    menu_family,
 )
 from ...domain.services.destructive_language_confirm import (
     cancel_text,
@@ -224,10 +224,13 @@ class PostbackHandler:
 
         if not event.reply_token or not event.group_id:
             return
-        action = event.data.split("=", 1)[1]
+        action, _, query = event.data.split("=", 1)[1].partition("&")
+        ui = ""
+        if query.startswith("ui="):
+            ui = query.split("=", 1)[1]
         records = self._language_records(event.group_id)
         codes = [code for code, _name in records if code]
-        family = menu_family(codes)
+        family = speaker_ui_family("", ui) if ui else "en"
         url = self._language_settings_url(event.group_id, family)
         if action == "help":
             english = howto_prompt(family="en", bot_name=self._bot_mention_name)
@@ -241,12 +244,11 @@ class PostbackHandler:
                 name: current_languages_localized_text(records, name) or ""
                 for name in ("ja", "zh", "ko", "th")
             }
-        text = group_language_copy(
-            codes,
+        text = single_language_copy(
+            lang=family,
             english=english,
             static=static,
             url=url,
-            translate=self._interface_translate(),
         )
         quick_reply = language_quick_replies(family, url)
         label, alt = settings_link_copy(family, self._interface_translate())

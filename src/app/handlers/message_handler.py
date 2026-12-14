@@ -98,6 +98,8 @@ from ...domain.services.language_mention import (
     enrollment_prompt,
     family_for,
     group_language_copy,
+    single_language_copy,
+    speaker_ui_family,
     howto_prompt,
     is_howto_loop,
     is_nonlinguistic,
@@ -1031,6 +1033,8 @@ class MessageHandler:
                     pairs,
                     url=self._language_settings_url(event.group_id, ""),
                     translate=self._group_copy_translate(),
+                    lang=instruction_lang or family,
+                    text=command_text,
                 )
             notice = unsupported_prompt(unsupported, family)
             if notice:
@@ -1151,7 +1155,12 @@ class MessageHandler:
         unsupported: Sequence[str] = (),
     ) -> None:
         url = self._language_settings_url(event.group_id, "")
-        ack = setup_confirmation(pairs, url=url, translate=self._group_copy_translate())
+        ack = setup_confirmation(
+            pairs,
+            url=url,
+            translate=self._group_copy_translate(),
+            lang=family,
+        )
         notice = unsupported_prompt(unsupported, family)
         if notice:
             ack = f"{ack}\n{notice}"
@@ -1341,7 +1350,7 @@ class MessageHandler:
                     )
                 elif action == "howto":
                     message = (decision.ack_text or "").strip()
-                    howto_family = reply_family(command_text, runtime.group_languages)
+                    howto_family = speaker_ui_family(command_text, instruction_lang)
                     # 「使い方を教えてと送って」でループさせず、その場で答える
                     if not message or is_howto_loop(message):
                         message = howto_prompt(family=howto_family)
@@ -1576,7 +1585,7 @@ class MessageHandler:
     ) -> bool:
         """モデルが取りこぼす言語設定・使い方を、固定文で返す。"""
 
-        family = self._reply_family_for(event.group_id, command_text, instruction_lang)
+        family = speaker_ui_family(command_text, instruction_lang)
         limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
         if command_trace:
             command_trace.set_decision(
@@ -1600,9 +1609,9 @@ class MessageHandler:
             def labels(target: str) -> list[str]:
                 return [language_label(code, target, stored=stored) for code, stored in records]
 
-            text, button_family = self._copy_for_group_languages(
-                event.group_id,
-                family,
+            text = single_language_copy(
+                lang=family,
+                text=command_text,
                 english=settings_help_prompt(
                     labels("en"),
                     family="en",
@@ -1618,43 +1627,45 @@ class MessageHandler:
                     )
                     for name in ("ja", "zh", "ko", "th")
                 },
+                url=self._language_settings_url(event.group_id, family),
             )
-            page_url = self._language_settings_url(event.group_id, button_family)
-            label, alt = settings_link_copy(instruction_lang or button_family, self._group_copy_translate())
+            page_url = self._language_settings_url(event.group_id, family)
+            label, alt = settings_link_copy(family, self._group_copy_translate())
             self._reply_guidance(
                 event,
                 attach_settings_button(
-                    settings_help_card(text, lang=button_family),
+                    settings_help_card(text, lang=family),
                     url=page_url,
                     label=label,
                     alt_text=alt,
                 ),
                 command_trace=command_trace,
-                quick_replies=self._language_quick_replies(event.group_id, button_family),
+                quick_replies=self._language_quick_replies(event.group_id, family),
             )
             return True
         if parsed.kind == "howto":
-            text, button_family = self._copy_for_group_languages(
-                event.group_id,
-                family,
+            text = single_language_copy(
+                lang=family,
+                text=command_text,
                 english=howto_prompt(family="en", bot_name=self._bot_mention_name),
                 static={
                     name: howto_prompt(family=name, bot_name=self._bot_mention_name)
                     for name in ("ja", "zh", "ko", "th")
                 },
+                url=self._language_settings_url(event.group_id, family),
             )
-            page_url = self._language_settings_url(event.group_id, button_family)
-            label, alt = settings_link_copy(instruction_lang or button_family, self._group_copy_translate())
+            page_url = self._language_settings_url(event.group_id, family)
+            label, alt = settings_link_copy(family, self._group_copy_translate())
             self._reply_guidance(
                 event,
                 attach_settings_button(
-                    howto_card(text, lang=button_family),
+                    howto_card(text, lang=family),
                     url=page_url,
                     label=label,
                     alt_text=alt,
                 ),
                 command_trace=command_trace,
-                quick_replies=self._language_quick_replies(event.group_id, button_family),
+                quick_replies=self._language_quick_replies(event.group_id, family),
             )
             return True
         if parsed.kind == "unsupported":
@@ -1721,13 +1732,13 @@ class MessageHandler:
         command_trace: _CommandTrace | None = None,
     ) -> bool:
         text = command_text or ""
-        family = self._reply_family_for(event.group_id, text, decision.instruction_language)
+        family = speaker_ui_family(text, decision.instruction_language)
         # 絵文字だけ・数字だけでは、モデルが reset_all と返しても設定を消さない
         if text and is_nonlinguistic(text):
             self._reply_text(event, unrecognized_prompt(family), command_trace=command_trace)
             return True
         # 手順の貼り付けは、リセット語だけで全消去しない。最終の言語集合へ畳む
-        compound = read_compound_command(text)
+        compound = read_compound_command(text, bot_name=self._bot_mention_name)
         if compound is not None:
             if compound.action == "ask":
                 return self._reply_unchanged_language_prompt(

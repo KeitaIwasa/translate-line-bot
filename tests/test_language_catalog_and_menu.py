@@ -218,36 +218,31 @@ def test_quick_reply_help_and_current_translate_into_group_languages():
 
     post("help")
     help_text = line.last_text or ""
-    assert "fr: Send a message in the group" in help_text
-    assert "es: Send a message in the group" in help_text
+    assert "Send a message in the group" in help_text
+    assert "fr: " not in help_text
     assert help_text.count("https://kotori-ai.com/api/group-languages") == 1
-    assert help_text.count("Send a message in the group") == 2
+    assert help_text.count("Send a message in the group") == 1
 
     post("current")
     current_text = line.last_text or ""
-    assert current_text.startswith("fr: ")
-    assert "es: " in current_text
-    assert "French" in current_text or "Spanish" in current_text
-    targets = [call[1] for call in interface.calls]
-    assert targets == [["fr", "es"], ["fr", "es"]]
+    assert current_text.startswith("fr: ") is False
+    assert "French" in current_text and "Spanish" in current_text
+    assert interface.calls == []
+
+    post("help&ui=th")
+    thai = line.last_text or ""
+    assert "ส่งข้อความในกลุ่ม" in thai
+    assert "Send a message in the group" not in thai
 
 
-def test_chat_settings_and_help_use_the_group_language():
-    """paramètres / ayuda も、Quick Reply と同じくグループの設定言語で返す。"""
+def test_chat_settings_and_help_use_the_speakers_language():
+    """paramètres / ayuda は話した人の言語。固定訳が無いので英語。グループ言語では返さない。"""
 
-    marks = {
-        "ja": ("今の翻訳言語", "グループにメッセージ"),
-        "en": ("Current translation languages", "Send a message in the group"),
-        "fr": ("fr: Current translation languages", "fr: Send a message in the group"),
-        "es": ("es: Current translation languages", "es: Send a message in the group"),
-        "th": ("ภาษาตอนนี้", "ส่งข้อความในกลุ่ม"),
-        "my": ("my: Current translation languages", "my: Send a message in the group"),
-        "ne": ("ne: Current translation languages", "ne: Send a message in the group"),
-        "vi": ("vi: Current translation languages", "vi: Send a message in the group"),
-        "yue": ("yue: Current translation languages", "yue: Send a message in the group"),
-    }
-    for code, (settings_mark, help_mark) in marks.items():
-        for trigger, mark in (("paramètres", settings_mark), ("ayuda", help_mark)):
+    for code in ("ja", "en", "fr", "es", "th", "my", "ne", "vi", "yue"):
+        for trigger, mark in (
+            ("paramètres", "Current translation languages"),
+            ("ayuda", "Send a message in the group"),
+        ):
             repo = _Repo([code])
             line = _Line()
             interface = _Interface()
@@ -257,10 +252,8 @@ def test_chat_settings_and_help_use_the_group_language():
             reply = line.last_text or ""
             assert mark in reply, (code, trigger, reply)
             assert reply.count("group-languages") == 1
+            assert "fr:" not in reply
+            assert "ภาษาตอนนี้" not in reply
+            assert "今の翻訳言語" not in reply
             body_calls = [targets for base, targets in interface.calls if base != "Language settings"]
-            if code in {"ja", "en", "th"}:
-                assert body_calls == [], (code, trigger)
-            else:
-                assert body_calls == [[code]], (code, trigger)
-            if code == "en":
-                assert "fr:" not in reply
+            assert body_calls == [], (code, trigger)

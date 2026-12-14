@@ -179,15 +179,29 @@ class _Step:
     swap_to: str = ""
 
 
-def read_compound_command(text: str) -> CompoundCommand | None:
+def _mention_pattern(bot_name: str = "") -> re.Pattern[str]:
+    """手順の中の @名前。設定された表示名と、従来の @KOTORI の両方を外す。"""
+
+    name = " ".join((bot_name or "").split())
+    extra = ""
+    if name and name.casefold() not in {"kotori", "kotori - ai翻訳"}:
+        extra = "|" + re.escape(name)
+    return re.compile(
+        rf"[@＠]\s*(?:KOTORI{extra})(?:\s*[-–—]\s*AI翻訳)?|KOTORI\s*[-–—]\s*AI翻訳",
+        re.IGNORECASE,
+    )
+
+
+def read_compound_command(text: str, *, bot_name: str = "") -> CompoundCommand | None:
     """貼り付けや複数行の操作なら最終状態を返す。1行の通常コマンドは None。"""
 
     raw = unicodedata.normalize("NFKC", (text or "").strip())
-    if not raw or not _looks_compound(raw):
+    pattern = _mention_pattern(bot_name)
+    if not raw or not _looks_compound(raw, pattern):
         return None
     steps: list[_Step] = []
     for line, numbered in _iter_steps(raw):
-        steps.extend(_classify(_clean_line(line), numbered=numbered))
+        steps.extend(_classify(_clean_line(line, pattern), numbered=numbered))
     commands = [step for step in steps if step.kind not in {"noise"}]
     if any(step.kind == "unsafe" for step in commands):
         return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
@@ -196,14 +210,16 @@ def read_compound_command(text: str) -> CompoundCommand | None:
     folded = _fold([step for step in commands if step.kind != "opaque"])
     if folded is not None:
         return folded
-    if _looks_pasted(raw) or is_explicit_language_reset(raw):
+    if _looks_pasted(raw, pattern) or is_explicit_language_reset(raw):
         return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
     return None
 
 
-def _looks_compound(text: str) -> bool:
+def _looks_compound(text: str, pattern: re.Pattern[str] | None = None) -> bool:
+    mention = pattern or _BOT_MENTION
     if len(_NUMBER_MARK.findall(text)) >= 2:
         return True
+    # 設定された表示名だけでは、通常の1行コマンドを貼り付け扱いにしない
     if _BOT_MENTION.search(text):
         return True
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -214,13 +230,14 @@ def _looks_compound(text: str) -> bool:
     for line, numbered in _iter_steps(text):
         if not line.strip():
             continue
-        kinds = {step.kind for step in _classify(_clean_line(line), numbered=numbered)}
+        kinds = {step.kind for step in _classify(_clean_line(line, mention), numbered=numbered)}
         if kinds & command_kinds:
             command_lines += 1
     return command_lines >= 2
 
 
-def _looks_pasted(text: str) -> bool:
+def _looks_pasted(text: str, pattern: re.Pattern[str] | None = None) -> bool:
+    del pattern
     if _BOT_MENTION.search(text):
         return True
     if len(_NUMBER_MARK.findall(text)) >= 2:
@@ -242,8 +259,9 @@ def _iter_steps(text: str):
         yield line, bool(_LINE_PREFIX.match(line.strip()))
 
 
-def _clean_line(line: str) -> str:
-    cleaned = _BOT_MENTION.sub(" ", line or "")
+def _clean_line(line: str, pattern: re.Pattern[str] | None = None) -> str:
+    mention = pattern or _BOT_MENTION
+    cleaned = mention.sub(" ", line or "")
     cleaned = _LINE_PREFIX.sub("", cleaned.strip())
     return re.sub(r"\s+", " ", cleaned).strip(" \t\"'「」『』")
 

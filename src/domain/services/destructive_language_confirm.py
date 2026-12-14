@@ -460,7 +460,8 @@ def result_text(
         prompt = selection_prompt(labels, family=_fixed_family(language), limit=spec.limit)
         return localize_notice(prompt, language, translate)
     pairs = [(code, "") for code in codes if code]
-    return setup_confirmation(pairs, url=url, translate=translate)
+    language = confirmation_family("", spec.family)
+    return setup_confirmation(pairs, url=url, translate=translate, lang=language)
 
 
 def cancel_text(family: str) -> str:
