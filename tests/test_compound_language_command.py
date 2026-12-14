@@ -3,6 +3,7 @@
 from src.app.handlers.message_handler import MessageHandler
 from src.domain import models
 from src.domain.services.compound_language_command import read_compound_command
+from src.domain.services.language_mention import explicit_replace_examples, read_mention
 from src.domain.services.explicit_language_reset import allows_language_reset, message_is_only_reset
 from src.domain.services.language_detection_service import LanguageDetectionService
 from tests.test_language_enrollment import (
@@ -440,6 +441,37 @@ def test_bare_lines_join_an_explicit_operation_instead_of_replacing_per_line():
     assert replaced is not None
     assert replaced.mode == "replace"
     assert [code for code, _name in replaced.languages] == ["en", "ja"]
+
+
+def test_explicit_replace_phrases_are_set_steps_not_lists():
+    """読み取りが受け付ける置換の印は、次の行があっても list ではなく set。"""
+
+    for phrase in explicit_replace_examples():
+        parsed = read_mention(phrase)
+        assert parsed.kind == "languages", phrase
+        assert parsed.mode == "set", phrase
+        command = read_compound_command(f"{phrase}\nAdd Thai")
+        assert command is not None, phrase
+        assert command.action == "apply", phrase
+        assert command.mode == "replace", phrase
+        codes = [code for code, _name in command.languages]
+        assert "th" in codes, phrase
+        for code, _name in parsed.languages:
+            assert code in codes, phrase
+
+
+def test_set_then_add_drops_languages_that_were_not_named():
+    text = "Set English and Japanese\nAdd Thai"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.mode == "replace"
+    assert [code for code, _name in command.languages] == ["en", "ja", "th"]
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"), confirm=True)
+    assert repo.languages == ["en", "ja", "th"]
+
+    text = "日本語と英語に設定して\nタイ語を追加して"
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"), confirm=True)
+    assert repo.languages == ["ja", "en", "th"]
 
 
 def test_numbered_language_lines_stay_sequential_steps():

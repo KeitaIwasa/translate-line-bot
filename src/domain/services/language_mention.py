@@ -363,6 +363,87 @@ _HOWTO_LOOP = re.compile(
     re.IGNORECASE,
 )
 
+# 置換だと分かる印。言語名だけは入れない。read_mention の空白処理と
+# 複数行の set 役割は、この並びだけを見る。
+_EXPLICIT_REPLACE_MARKERS: tuple[str, ...] = (
+    "change to",
+    "switch to",
+    "に設定して",
+    "を設定して",
+    "だけにして",
+    "に変えて",
+    "にかえて",
+    "に変更して",
+    "に切り替えて",
+    "設定して",
+    "にして",
+    "设置为",
+    "設置為",
+    "只保留",
+    "切换到",
+    "切換到",
+    "设为",
+    "設為",
+    "只要",
+    "으로 설정",
+    "로 설정",
+    "설정해",
+    "ตั้งเป็น",
+    "เท่านั้น",
+    "only",
+    "just",
+    "set",
+    "のみ",
+    "だけ",
+    "설정",
+    "設定",
+    "만",
+)
+
+
+def _compile_replace_markers(markers: tuple[str, ...]) -> re.Pattern[str]:
+    """長い印を先に置く。ASCII は単語の途中（settings の set など）に掛けない。"""
+
+    parts: list[str] = []
+    for marker in sorted(markers, key=len, reverse=True):
+        escaped = re.escape(marker)
+        if marker.isascii():
+            parts.append(rf"\b{escaped}\b")
+        else:
+            parts.append(escaped)
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+# 複数行の分類も同じ印を使う
+EXPLICIT_REPLACE_PATTERN = _compile_replace_markers(_EXPLICIT_REPLACE_MARKERS)
+
+
+def explicit_replace_examples() -> tuple[str, ...]:
+    """印ごとに、read_mention が置換として読む1文。印を足したらここも通る。"""
+
+    return tuple(_example_for_replace_marker(marker) for marker in _EXPLICIT_REPLACE_MARKERS)
+
+
+def _example_for_replace_marker(marker: str) -> str:
+    if marker.isascii():
+        if marker == "only":
+            return "English and Japanese only"
+        return f"{marker} English and Japanese"
+    if re.search(r"[\uac00-\ud7af]", marker):
+        if marker == "만":
+            return "영어와 일본어만"
+        if marker.startswith(("로", "으로")):
+            return f"영어와 일본어{marker}"
+        return f"영어와 일본어 {marker}"
+    if re.search(r"[\u0e00-\u0e7f]", marker):
+        if marker == "เท่านั้น":
+            return "อังกฤษเท่านั้น"
+        return f"{marker}อังกฤษ"
+    if re.search(r"[ぁ-んァ-ン]", marker) or marker in {"設定", "のみ", "だけ"}:
+        return f"日本語と英語{marker}"
+    return f"{marker}英语、日语"
+
+
 _LATIN_FILLERS = (
     "please",
     "translate",
@@ -375,10 +456,7 @@ _LATIN_FILLERS = (
     "please",
     "want",
     "into",
-    "only",
-    "just",
     "add",
-    "set",
     "and",
     "or",
     "et",
@@ -405,10 +483,6 @@ _KANA_FILLERS = (
     "を消して",
     "消して",
     "抜いて",
-    "に設定して",
-    "を設定して",
-    "設定して",
-    "にして",
     "してください",
     "してほしい",
     "してね",
@@ -418,11 +492,8 @@ _KANA_FILLERS = (
     "翻訳",
     "追加",
     "削除",
-    "設定",
     "言語",
     "して",
-    "だけ",
-    "のみ",
     "全部",
     "すべて",
     "全て",
@@ -1637,7 +1708,7 @@ def _residual_empty(normalized: str, spans: Sequence[tuple[int, int]]) -> bool:
 
 
 def _strip_filler(text: str) -> str:
-    leftover = text
+    leftover = EXPLICIT_REPLACE_PATTERN.sub(" ", text)
     for word in _LATIN_FILLERS:
         leftover = re.sub(rf"\b{word}\b", " ", leftover, flags=re.IGNORECASE)
     leftover = re.sub(r"\s+", "", leftover)

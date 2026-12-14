@@ -11,7 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from .explicit_language_reset import is_explicit_language_reset, message_is_only_reset
-from .language_mention import read_mention
+from .language_mention import EXPLICIT_REPLACE_PATTERN, read_mention
 
 # 手順の言語名を読むときだけ外す接続や動詞。1行コマンドの判定には使わない
 _GLUE = (
@@ -117,10 +117,7 @@ _ROLE_PATTERNS = (
     ),
     (
         "set",
-        re.compile(
-            r"にして|のみ|\bonly\b|设为|設為|设置为|設置為",
-            re.IGNORECASE,
-        ),
+        EXPLICIT_REPLACE_PATTERN,
     ),
 )
 _CLAUSE_EDGE = re.compile(
@@ -288,12 +285,12 @@ def _classify(line: str, *, numbered: bool = False) -> list[_Step]:  # pylint: d
             kind = "remove"
         elif adding:
             kind = "add"
+        elif numbered or EXPLICIT_REPLACE_PATTERN.search(line):
+            # 番号付きの手順、または置換の印。このときだけ行単位の置換
+            kind = "set"
         elif roles and roles[0][2] == "swap":
             # 入れ替えの動詞があるのに向きが取れない。列挙としての置換にはしない
             kind = "unsafe"
-        elif (roles and roles[0][2] == "set") or numbered:
-            # 置換の動詞、または番号付きの手順。このときだけ行単位の置換
-            kind = "set"
         else:
             # 言語名だけの行。改行で分かれていても、最後の行へ畳まない
             kind = "list"
