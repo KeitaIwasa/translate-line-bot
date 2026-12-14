@@ -1289,6 +1289,20 @@ def _detect_reply_family(text: str) -> str:
     return ""
 
 
+def one_line_command_prompt(family: str) -> str:
+    """複数手順や長い貼り付けでは設定を変えず、1行の送り方を案内する。原文は英語。"""
+
+    if family == "ja":
+        return "設定は変えていないよ。1行で送ってね。\n例: 英語と日本語にして"
+    if family == "zh":
+        return "设置没有改。请用一行发送。\n例如：英语和日语"
+    if family == "ko":
+        return "설정은 바꾸지 않았어. 한 줄로 보내 줘.\n예: 영어랑 일본어"
+    if family == "th":
+        return "ยังไม่ได้เปลี่ยนการตั้งค่า ส่งมาบรรทัดเดียว\nเช่น อังกฤษกับญี่ปุ่น"
+    return "I didn't change the settings. Send one line.\nExample: English and Japanese"
+
+
 def enrollment_prompt(family: str) -> str:
     """言語が読めなかったとき。失敗ではなく、設定の案内。"""
 

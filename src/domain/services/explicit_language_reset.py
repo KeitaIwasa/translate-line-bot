@@ -1,6 +1,9 @@
+"""言語設定の全消去を、短い明示依頼のときだけ許す。"""
+
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # 「すべての言語」と消去語が離れていてもリセット。「すべて削除」の隣接だけでなく、
 # 「すべての言語を削除」「remove all languages」も対象にする。
@@ -25,13 +28,55 @@ _EXPLICIT_RESET = re.compile(
 )
 
 
+# リセット語を除いたあとに残ってよい、設定そのものを指す語
+_RESET_FILLER = re.compile(
+    r"(?:言語|設定|翻訳|全部|すべて|全て|全|して|ください|下さい|お願い|します|する)"
+)
+_RESET_PARTICLE = re.compile(r"[をにはがのでともねよ]")
+_RESET_LATIN_FILLER = re.compile(
+    r"\b(?:please|the|all|my|your|language|languages|settings|setting|"
+    r"translation|translations|to|of|a|an)\b",
+    re.IGNORECASE,
+)
+# これより長い1行は、リセット語があっても「その文自体がリセット依頼」ではない
+_SHORT_RESET_CHARS = 80
+
+
 def is_explicit_language_reset(text: str) -> bool:
     """英語・日本語の全消去表現があるときだけ True。他言語の根拠には使わない。"""
 
     return bool(_EXPLICIT_RESET.search(text or ""))
 
 
-def allows_language_reset(*, explicit_reset: bool, text: str) -> bool:
-    """リセットしてよいか。モデルの明示フラグか、英語・日本語の追加の肯定信号だけを見る。"""
+def message_is_only_reset(text: str) -> bool:
+    """文全体が短い明示リセットか。長い文や手順の中のリセット語は False。"""
 
-    return bool(explicit_reset) or is_explicit_language_reset(text)
+    raw = unicodedata.normalize("NFKC", (text or "").strip())
+    if not raw or "\n" in raw or len(raw) > _SHORT_RESET_CHARS:
+        return False
+    if not _EXPLICIT_RESET.search(raw):
+        return False
+    cleaned = _EXPLICIT_RESET.sub(" ", raw)
+    cleaned = _RESET_LATIN_FILLER.sub(" ", cleaned)
+    cleaned = _RESET_FILLER.sub("", cleaned)
+    cleaned = _RESET_PARTICLE.sub("", cleaned)
+    cleaned = re.sub(r"[\s\d\W_]+", "", cleaned, flags=re.UNICODE)
+    return cleaned == ""
+
+
+def allows_language_reset(*, explicit_reset: bool, text: str) -> bool:
+    """全消去してよいか。メッセージ自体が短いリセット依頼のときだけ True。
+
+    英語・日本語のリセット語が長い文や貼り付けの中にあるだけでは消さない。
+    モデルのフラグは、その語が無くて文が短いとき（他言語の全消去）に使う。
+    """
+
+    raw = unicodedata.normalize("NFKC", (text or "").strip())
+    if not raw or "\n" in raw or len(raw) > _SHORT_RESET_CHARS:
+        return False
+    if message_is_only_reset(raw):
+        return True
+    # リセット語が残りの文に埋もれている。フラグが立っていても消さない
+    if _EXPLICIT_RESET.search(raw):
+        return False
+    return bool(explicit_reset)

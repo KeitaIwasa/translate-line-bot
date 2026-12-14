@@ -1,0 +1,244 @@
+"""貼り付けた手順で言語が消えないことと、短いリセットは残ること。"""
+
+from src.app.handlers.message_handler import MessageHandler
+from src.domain import models
+from src.domain.services.compound_language_command import read_compound_command
+from src.domain.services.explicit_language_reset import allows_language_reset, message_is_only_reset
+from src.domain.services.language_detection_service import LanguageDetectionService
+from tests.test_language_enrollment import (
+    DummyCommandRouter,
+    DummyInterfaceTranslation,
+    DummyLangPrefService,
+    DummyTranslationService,
+    RecordingLineClient,
+    _ClearingRepo,
+    _settings_event,
+)
+
+_PASTED_JA = (
+    "グループ内で、KOTORIをメンションして次を送ってください。\n"
+    "1. @KOTORI リセット\n"
+    "2. @KOTORI 日本語とミャンマー語とベトナム語にして"
+)
+_SETTINGS_URL = "https://kotori.example/languages"
+
+
+class _Pages:
+    def create_language_settings_url(self, _group_id, *, family=""):
+        del family
+        return _SETTINGS_URL
+
+
+def _handler(repo, line):
+    return MessageHandler(
+        line_client=line,
+        translation_service=DummyTranslationService(),
+        interface_translation=DummyInterfaceTranslation(),
+        language_detector=LanguageDetectionService(),
+        language_pref_service=DummyLangPrefService(models.LanguagePreference(supported=[])),
+        command_router=DummyCommandRouter(),
+        repo=repo,
+        max_context_messages=1,
+        max_group_languages=5,
+        translation_retry=1,
+        bot_mention_name="bot",
+        subscription_service=_Pages(),
+    )
+
+
+def _reset_decision(lang="ja"):
+    return models.CommandDecision(
+        action="language_settings",
+        operation="reset_all",
+        instruction_language=lang,
+        explicit_reset=True,
+        ack_text="リセットしました",
+    )
+
+
+def _apply(text, *, initial=("ja", "en"), lang="ja"):
+    line = RecordingLineClient()
+    repo = _ClearingRepo(initial=list(initial))
+    handler = _handler(repo, line)
+    handled = handler._handle_language_settings(_settings_event(text), _reset_decision(lang), text)
+    assert handled is True
+    return repo, line.last_text or ""
+
+
+def test_one_line_commands_are_not_compound():
+    for text in (
+        "英語と日本語にして",
+        "タイ語を追加して",
+        "韓国語を外して",
+        "リセット",
+        "reset",
+        "全部の言語を削除",
+        "すべての言語を削除",
+        "remove all languages",
+        "English and Japanese",
+        "Add Thai",
+        "Remove Korean",
+        "英语和日语",
+        "添加泰语",
+        "去掉韩语",
+        "영어랑 일본어로 해 줘",
+        "태국어 추가해 줘",
+        "อังกฤษกับญี่ปุ่น",
+        "เพิ่มไทย",
+        "เอากาหลีออก",
+    ):
+        assert read_compound_command(text) is None, text
+
+
+def test_short_reset_phrases_are_only_the_reset():
+    for text in ("リセット", "reset", "言語設定をリセットして", "全部の言語を削除", "remove all languages"):
+        assert message_is_only_reset(text), text
+        assert allows_language_reset(explicit_reset=False, text=text) is True
+    sentence = "今日のミーティングが終わったら、言語設定をリセットしてから資料を共有します。"
+    assert message_is_only_reset(sentence) is False
+    assert allows_language_reset(explicit_reset=True, text=sentence) is False
+
+
+def test_pasted_japanese_guidance_replaces_with_the_later_languages():
+    command = read_compound_command(_PASTED_JA)
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "replace"
+    assert [code for code, _name in command.languages] == ["ja", "my", "vi"]
+
+    repo, reply = _apply(_PASTED_JA)
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "my", "vi"]
+    assert repo.translation_enabled is True
+    assert "have been reset" not in reply.lower()
+
+
+def test_pasted_guidance_in_en_zh_ko_th_replaces_instead_of_clearing():
+    samples = {
+        "en": (
+            "In the group, mention KOTORI and send the following:\n"
+            "1. @KOTORI reset\n"
+            "2. @KOTORI English and Japanese",
+            ["en", "ja"],
+        ),
+        "zh": (
+            "在群里提及KOTORI，然后发送下面的内容。\n"
+            "1. @KOTORI 重置\n"
+            "2. @KOTORI 日语、英语",
+            ["ja", "en"],
+        ),
+        "ko": (
+            "그룹에서 KOTORI를 멘션하고 다음을 보내 주세요.\n"
+            "1. @KOTORI 초기화\n"
+            "2. @KOTORI 영어랑 일본어",
+            ["en", "ja"],
+        ),
+        "th": (
+            "ในกลุ่มให้กล่าวถึง KOTORI แล้วส่งข้อความต่อไปนี้\n"
+            "1. @KOTORI รีเซ็ต\n"
+            "2. @KOTORI อังกฤษกับญี่ปุ่น",
+            ["en", "ja"],
+        ),
+    }
+    for lang, (text, codes) in samples.items():
+        repo, _reply = _apply(text, lang=lang)
+        assert repo.reset_called is False, lang
+        assert repo.languages == codes, lang
+        assert repo.translation_enabled is True, lang
+
+
+def test_numbered_list_without_a_bot_mention_replaces_languages():
+    text = "1. リセット\n2. 日本語と英語にして"
+    repo, _reply = _apply(text)
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en"]
+    assert repo.translation_enabled is True
+
+
+def test_plain_reset_and_english_reset_still_clear_languages():
+    for text, lang in (("リセット", "ja"), ("reset", "en"), ("全部の言語を削除", "ja")):
+        repo, reply = _apply(text, lang=lang)
+        assert repo.reset_called is True, text
+        assert repo.languages == [], text
+        assert repo.translation_enabled is False, text
+        assert "have been reset" in reply.lower()
+
+
+def test_reset_word_inside_a_long_sentence_does_not_change_settings():
+    text = "今日のミーティングが終わったら、言語設定をリセットしてから資料を共有します。それまでに参加者へ連絡します。"
+    repo, reply = _apply(text, initial=("ja", "en", "th"))
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en", "th"]
+    assert repo.translation_enabled is True
+    assert "英語と日本語にして" in reply
+    assert _SETTINGS_URL in reply
+
+
+def test_unsupported_languages_in_the_second_step_do_not_clear_settings():
+    samples = (
+        "1. リセット\n2. クリンゴン語とエスペラント語",
+        "1. reset\n2. Klingon and Esperanto",
+    )
+    for text in samples:
+        repo, reply = _apply(text, initial=("ja", "en"))
+        assert repo.reset_called is False, text
+        assert repo.languages == ["ja", "en"], text
+        assert repo.translation_enabled is True, text
+        assert "英語と日本語にして" in reply or "English and Japanese" in reply
+        assert _SETTINGS_URL in reply
+        assert "クリンゴン" in reply or "Klingon" in reply
+
+
+def test_mixed_language_steps_keep_the_final_set():
+    text = "1. reset\n2. 日本語と English\n3. 태국어 추가해 줘"
+    repo, _reply = _apply(text, initial=("ko", "vi"), lang="en")
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en", "th"]
+    assert repo.translation_enabled is True
+
+
+def test_line_separated_add_and_remove_do_not_reset():
+    text = "タイ語を追加して\n韓国語を外して"
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"))
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en", "th"]
+    assert repo.translation_enabled is True
+
+
+def test_emoji_and_numbers_do_not_change_settings():
+    for text in ("😀😀😂", "12345", "1 2 3"):
+        repo, reply = _apply(text, initial=("ja", "en"))
+        assert repo.reset_called is False, text
+        assert repo.languages == ["ja", "en"], text
+        assert repo.translation_enabled is True, text
+        assert "have been reset" not in reply.lower()
+
+
+def test_very_long_pasted_text_does_not_change_settings():
+    text = (
+        "グループ内で、KOTORIをメンションして次を送ってください。言語をリセットする話も含まれます。\n"
+        + ("この文章は操作手順ではなく、設定を変えないための長い説明です。リセットという語もここにある。\n" * 40)
+    )
+    assert len(text) > 1000
+    repo, reply = _apply(text, initial=("ja", "my", "vi"))
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "my", "vi"]
+    assert repo.translation_enabled is True
+    assert "英語と日本語にして" in reply
+    assert _SETTINGS_URL in reply
+
+
+def test_one_line_language_commands_still_update_without_a_reset():
+    repo, _reply = _apply("英語と日本語にして", initial=("th", "ko"))
+    assert repo.reset_called is False
+    assert repo.languages == ["en", "ja"]
+    assert repo.translation_enabled is True
+
+    repo, _reply = _apply("タイ語を追加して", initial=("ja", "en"))
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en", "th"]
+
+    repo, _reply = _apply("韓国語を外して", initial=("ja", "en", "ko"))
+    assert repo.reset_called is False
+    assert repo.languages == ["ja", "en"]
+    assert repo.translation_enabled is True

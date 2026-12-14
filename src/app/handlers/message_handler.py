@@ -73,7 +73,8 @@ from ..subscription_templates import (
 from ...domain.services.subscription_service import SubscriptionService
 from ...domain.services.quota_service import QuotaService
 from ...domain.services.translation_flow_service import TranslationFlowService
-from ...domain.services.explicit_language_reset import allows_language_reset
+from ...domain.services.compound_language_command import read_compound_command
+from ...domain.services.explicit_language_reset import allows_language_reset, is_explicit_language_reset
 from ...domain.services.language_mention import (
     MentionRead,
     catalog_prompt,
@@ -89,6 +90,7 @@ from ...domain.services.language_mention import (
     menu_family,
     need_both_languages_prompt,
     needs_catalog_fallback,
+    one_line_command_prompt,
     read_mention,
     reply_family,
     settings_help_prompt,
@@ -1636,6 +1638,40 @@ class MessageHandler:
     ) -> bool:
         text = command_text or ""
         family = self._reply_family_for(event.group_id, text, decision.instruction_language)
+        # 絵文字だけ・数字だけでは、モデルが reset_all と返しても設定を消さない
+        if text and is_nonlinguistic(text):
+            self._reply_text(event, unrecognized_prompt(family), command_trace=command_trace)
+            return True
+        # 手順の貼り付けは、リセット語だけで全消去しない。最終の言語集合へ畳む
+        compound = read_compound_command(text)
+        if compound is not None:
+            if compound.action == "ask":
+                return self._reply_unchanged_language_prompt(
+                    event,
+                    family,
+                    compound.unsupported,
+                    command_trace=command_trace,
+                )
+            limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
+            update = decide_language_update(
+                mode=compound.mode,
+                current=self._current_language_pairs(event.group_id),
+                requested=compound.languages,
+                remove=compound.remove,
+                limit=limit,
+                family=family,
+                kind="languages",
+                unsupported=compound.unsupported,
+            )
+            return self._dispatch_language_update(
+                event,
+                update,
+                family,
+                compound.unsupported,
+                source="settings",
+                instruction_lang=decision.instruction_language,
+                command_trace=command_trace,
+            )
         parsed = read_mention(text)
         # 未設定のカタログ外は、ここでも一部保存せず propose へ戻す
         if needs_catalog_fallback(parsed) and not self._current_language_pairs(event.group_id):
@@ -1646,10 +1682,6 @@ class MessageHandler:
                 self._with_settings_link(event.group_id, enrollment_prompt(family), family),
                 command_trace=command_trace,
             )
-            return True
-        # 絵文字だけ・数字だけでは、モデルが reset_all と返しても設定を消さない
-        if text and is_nonlinguistic(text):
-            self._reply_text(event, unrecognized_prompt(family), command_trace=command_trace)
             return True
         limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
         # 文面から読めた操作は、モデルの operation より先に同じ決定表へ乗せる
@@ -1716,6 +1748,18 @@ class MessageHandler:
         if op == "reset_all" and not named:
             if allows_language_reset(explicit_reset=decision.explicit_reset, text=text):
                 return LanguageUpdate(action="reset", mode="reset", state=state, enable_translation=False)
+            # 長い文の中のリセット語では消さない。1行で送り直す案内だけ返す
+            if is_explicit_language_reset(text):
+                return LanguageUpdate(
+                    action="reply",
+                    mode="unknown",
+                    state=state,
+                    reply=self._with_settings_link(
+                        event.group_id,
+                        one_line_command_prompt(family),
+                        family,
+                    ),
+                )
             return LanguageUpdate(action="show", mode="show", state=state)
         if op == "reset_all":
             mode, requested, remove = "replace", add_langs, ()
@@ -1736,6 +1780,26 @@ class MessageHandler:
             family=family,
             kind="languages",
         )
+
+    def _reply_unchanged_language_prompt(
+        self,
+        event: models.MessageEvent,
+        family: str,
+        unsupported: Sequence[str],
+        *,
+        command_trace: _CommandTrace | None,
+    ) -> bool:
+        """設定も翻訳のオンオフも変えず、1行コマンドと設定ページを案内する。"""
+
+        notice = unsupported_prompt(unsupported, family)
+        prompt = one_line_command_prompt(family)
+        body = f"{notice}\n{prompt}" if notice else prompt
+        self._reply_text(
+            event,
+            self._with_settings_link(event.group_id, body, family),
+            command_trace=command_trace,
+        )
+        return True
 
     def _language_settings_url(self, group_id: str, family: str) -> str:
         builder = getattr(self._subscription_service, "create_language_settings_url", None)

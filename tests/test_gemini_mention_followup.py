@@ -86,6 +86,7 @@ def test_language_settings_prompt_does_not_reset_when_languages_are_unnamed():
     assert "「Xだけにして」" in prompt
     assert '"only X"' in prompt
     assert 'Use operation "add_and_remove", not "reset_all".' in prompt
+    assert "pasted instructions" in prompt
     from src.infra.gemini_mention_followup import _LANGUAGE_SCHEMA
 
     assert _LANGUAGE_SCHEMA["properties"]["explicit_reset"]["type"] == "boolean"
@@ -149,6 +150,32 @@ def test_explicit_reset_request_keeps_reset_all():
 
     assert decision.operation == "reset_all"
     assert decision.explicit_reset is True
+
+
+def test_pasted_guidance_with_a_reset_word_is_not_reset_all():
+    """貼り付け手順のリセット語だけでは、言語リストが空の reset_all を残さない。"""
+
+    pasted = (
+        "グループ内で、KOTORIをメンションして次を送ってください。\n"
+        "1. @KOTORI リセット\n"
+        "2. @KOTORI 日本語と英語にして"
+    )
+    payload = {
+        "operation": "reset_all",
+        "languages_to_add": [],
+        "languages_to_remove": [],
+        "instruction_language": "ja",
+        "ack_text": "リセットしました",
+        "explicit_reset": True,
+    }
+    session = _Session(_Response(text=json.dumps(payload)))
+    decision = _follow_up(session).complete(
+        "language_settings",
+        json.dumps({"user_message": pasted}, ensure_ascii=False),
+    )
+
+    assert decision.operation == "show"
+    assert decision.explicit_reset is False
 
 
 def test_explicit_reset_flag_keeps_reset_for_spanish_and_persian():
