@@ -95,7 +95,15 @@ def test_one_line_commands_are_not_compound():
 
 
 def test_short_reset_phrases_are_only_the_reset():
-    for text in ("リセット", "reset", "言語設定をリセットして", "全部の言語を削除", "remove all languages"):
+    for text in (
+        "リセット",
+        "reset",
+        "言語設定をリセットして",
+        "全部の言語を削除",
+        "remove all languages",
+        "リセットしてほしい",
+        "Please reset everything",
+    ):
         assert message_is_only_reset(text), text
         assert allows_language_reset(explicit_reset=False, text=text) is True
     sentence = "今日のミーティングが終わったら、言語設定をリセットしてから資料を共有します。"
@@ -233,6 +241,65 @@ def test_very_long_pasted_text_does_not_change_settings():
     assert repo.translation_enabled is True
     assert "英語と日本語にして" in reply
     assert _SETTINGS_URL in reply
+
+
+def test_unregistered_instruction_language_translates_the_one_line_prompt():
+    class _Translator:
+        def __init__(self):
+            self.languages = []
+
+        def translate(self, **kwargs):
+            self.languages.append(list(kwargs["candidate_languages"]))
+            return [models.TranslationResult(lang="vi", text="[vi]send one line")]
+
+    line = RecordingLineClient()
+    repo = _ClearingRepo(initial=["ja", "en"])
+    handler = _handler(repo, line)
+    handler._translation = _Translator()
+    text = "1. reset\n2. Klingon and Esperanto"
+    decision = models.CommandDecision(
+        action="language_settings",
+        operation="reset_all",
+        instruction_language="vi",
+        explicit_reset=True,
+        ack_text="",
+    )
+    assert handler._handle_language_settings(_settings_event(text), decision, text) is True
+    assert repo.languages == ["ja", "en"]
+    assert handler._translation.languages == [["vi"]]
+    assert "[vi]send one line" in (line.last_text or "")
+
+
+def test_a_later_set_replaces_earlier_languages():
+    text = "1. reset\n2. English and Japanese\n3. French only"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "replace"
+    assert [code for code, _name in command.languages] == ["fr"]
+
+
+def test_a_later_remove_cancels_an_earlier_add():
+    command = read_compound_command("タイ語を追加して\nタイ語を外して")
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "remove"
+    assert [code for code, _name in command.languages] == ["th"]
+
+    untouched, _reply = _apply("タイ語を追加して\nタイ語を外して", initial=("ja", "en"))
+    assert untouched.languages == ["ja", "en"]
+
+    removed, _reply = _apply(
+        "タイ語を追加して\nタイ語を外して",
+        initial=("ja", "en", "th"),
+        confirm=True,
+    )
+    assert removed.languages == ["ja", "en"]
+
+    restored = read_compound_command("韓国語を外して\n韓国語を追加して")
+    assert restored is not None
+    assert restored.mode == "add"
+    assert [code for code, _name in restored.languages] == ["ko"]
 
 
 def test_one_line_language_commands_still_update_without_a_reset():

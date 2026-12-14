@@ -30,12 +30,15 @@ _EXPLICIT_RESET = re.compile(
 
 # リセット語を除いたあとに残ってよい、設定そのものを指す語
 _RESET_FILLER = re.compile(
-    r"(?:言語|設定|翻訳|全部|すべて|全て|全|して|ください|下さい|お願い|します|する)"
+    r"(?:言語|設定|翻訳|全部|すべて|全て|全"
+    r"|してください|して下さい|してほしいです|して欲しいです|してほしい|して欲しい"
+    r"|したいです|したい|して|ください|下さい|お願い|します|する"
+    r"|ほしいです|欲しいです|ほしい|欲しい|です|ます)"
 )
 _RESET_PARTICLE = re.compile(r"[をにはがのでともねよ]")
 _RESET_LATIN_FILLER = re.compile(
     r"\b(?:please|the|all|my|your|language|languages|settings|setting|"
-    r"translation|translations|to|of|a|an)\b",
+    r"translation|translations|to|of|a|an|everything|now|just|it)\b",
     re.IGNORECASE,
 )
 # これより長い1行は、リセット語があっても「その文自体がリセット依頼」ではない

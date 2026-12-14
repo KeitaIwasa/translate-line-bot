@@ -203,7 +203,7 @@ def _clean_line(line: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" \t\"'「」『』")
 
 
-def _classify(line: str) -> _Step:
+def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements
     if not line:
         return _Step("noise")
     if _is_preamble(line) and not _languages_in(line):
@@ -297,15 +297,18 @@ def _union(groups: list[tuple[tuple[str, str], ...]]) -> tuple[tuple[str, str], 
     return tuple(merged)
 
 
-def _fold(steps: list[_Step]) -> CompoundCommand | None:
-    """リセットのあとの言語指定は、その集合への置き換えにする。"""
+def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
+    steps: list[_Step],
+) -> CompoundCommand | None:
+    """手順は入力順に畳む。置換はそれまでの集合を捨て、後の削除は先の追加を取り消す。"""
 
     if not steps:
         return None
-    saw_reset = False
+    replacing = False
+    saw_edit = False
     sets: list[tuple[tuple[str, str], ...]] = []
-    adds: list[tuple[tuple[str, str], ...]] = []
-    removes: list[str] = []
+    add_pairs: dict[str, tuple[str, str]] = {}
+    remove_codes: list[str] = []
     unsupported: list[str] = []
 
     def _drop_from_sets(codes: set[str]) -> None:
@@ -314,37 +317,50 @@ def _fold(steps: list[_Step]) -> CompoundCommand | None:
             kept.append(tuple(pair for pair in group if pair[0] not in codes))
         sets[:] = kept
 
+    def _clear_patch() -> None:
+        add_pairs.clear()
+        remove_codes.clear()
+
     for step in steps:
         unsupported.extend(step.unsupported)
         if step.kind == "reset":
-            saw_reset = True
+            replacing = True
+            saw_edit = True
             sets = []
-            adds = []
-            removes = []
+            _clear_patch()
             continue
         if step.kind == "unsupported":
             continue
         if step.kind == "set":
-            if saw_reset:
-                adds = []
-                removes = []
-            sets.append(step.languages)
+            # 置換は、それまでに足した言語も置き換える
+            replacing = True
+            saw_edit = True
+            sets = [step.languages]
+            _clear_patch()
             continue
         if step.kind == "add":
-            if saw_reset or sets:
+            saw_edit = True
+            if replacing:
                 sets.append(step.languages)
             else:
-                adds.append(step.languages)
+                for pair in step.languages:
+                    code = pair[0]
+                    remove_codes = [item for item in remove_codes if item != code]
+                    add_pairs[code] = pair
             continue
         if step.kind == "remove":
+            saw_edit = True
             codes = [code for code, _name in step.languages]
-            if saw_reset or sets:
+            if replacing:
                 _drop_from_sets(set(codes))
             else:
-                removes.extend(codes)
+                for code in codes:
+                    add_pairs.pop(code, None)
+                    if code not in remove_codes:
+                        remove_codes.append(code)
 
     unique_unsupported = tuple(dict.fromkeys(name for name in unsupported if name))
-    if saw_reset or sets:
+    if replacing:
         languages = _union(sets)
         if not languages:
             return CompoundCommand(action="ask", unsupported=unique_unsupported)
@@ -354,28 +370,28 @@ def _fold(steps: list[_Step]) -> CompoundCommand | None:
             languages=languages,
             unsupported=unique_unsupported,
         )
-    if adds and removes:
+    if add_pairs and remove_codes:
         return CompoundCommand(
             action="apply",
             mode="add_remove",
-            languages=_union(adds),
-            remove=tuple(dict.fromkeys(removes)),
+            languages=tuple(add_pairs.values()),
+            remove=tuple(remove_codes),
             unsupported=unique_unsupported,
         )
-    if adds:
+    if add_pairs:
         return CompoundCommand(
             action="apply",
             mode="add",
-            languages=_union(adds),
+            languages=tuple(add_pairs.values()),
             unsupported=unique_unsupported,
         )
-    if removes:
+    if remove_codes:
         return CompoundCommand(
             action="apply",
             mode="remove",
-            languages=tuple((code, "") for code in dict.fromkeys(removes)),
+            languages=tuple((code, "") for code in remove_codes),
             unsupported=unique_unsupported,
         )
-    if unique_unsupported:
+    if unique_unsupported or saw_edit:
         return CompoundCommand(action="ask", unsupported=unique_unsupported)
     return None

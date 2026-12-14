@@ -936,6 +936,7 @@ class MessageHandler:
                 confirm_family,
                 command_trace=command_trace,
                 limit=limit,
+                instruction_lang=instruction_lang,
             )
         if update.action == "reset":
             self._repo.reset_group_language_settings(event.group_id)
@@ -1676,6 +1677,7 @@ class MessageHandler:
                     family,
                     compound.unsupported,
                     command_trace=command_trace,
+                    instruction_lang=decision.instruction_language,
                 )
             limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
             update = decide_language_update(
@@ -1735,7 +1737,14 @@ class MessageHandler:
                 command_text=text,
                 limit=limit,
             )
-        update = self._language_update_from_decision(event, decision, text, family, limit)
+        update = self._language_update_from_decision(
+            event,
+            decision,
+            text,
+            family,
+            limit,
+            command_trace=command_trace,
+        )
         if update is None:
             logger.info("Unsupported language operation", extra={"op": decision.operation})
             return self._respond_unknown_instruction(
@@ -1764,20 +1773,33 @@ class MessageHandler:
         *,
         command_trace: _CommandTrace | None,
         limit: int | None = None,
+        instruction_lang: str = "",
     ) -> bool:
         """保存せず、確定とキャンセルの Flex を返す。ボタンが作れなければ何も変えない。"""
 
         spec = spec_from_update(update, family=family, limit=limit)
         group_id = event.group_id or ""
         if spec is None or not group_id or not event.reply_token:
-            return self._reply_unchanged_language_prompt(event, family, (), command_trace=command_trace)
+            return self._reply_unchanged_language_prompt(
+                event,
+                family,
+                (),
+                command_trace=command_trace,
+                instruction_lang=instruction_lang,
+            )
         issued = issue_confirmation_id(self._repo, group_id)
         exp = current_unix_time() + CONFIRM_TTL_SECONDS
         confirm_data = build_postback(spec, group_id=group_id, issued_id=issued, action="ok", exp=exp)
         cancel_data = build_postback(spec, group_id=group_id, issued_id=issued, action="cancel", exp=exp)
         if not confirm_data or not cancel_data:
             consume_confirmation(self._repo, group_id, issued)
-            return self._reply_unchanged_language_prompt(event, family, (), command_trace=command_trace)
+            return self._reply_unchanged_language_prompt(
+                event,
+                family,
+                (),
+                command_trace=command_trace,
+                instruction_lang=instruction_lang,
+            )
         self._reply_guidance(
             event,
             confirmation_card(update, family=family, confirm_data=confirm_data, cancel_data=cancel_data),
@@ -1792,6 +1814,8 @@ class MessageHandler:
         text: str,
         family: str,
         limit: int,
+        *,
+        command_trace: _CommandTrace | None = None,
     ) -> LanguageUpdate | None:
         """モデルの operation を決定表のモードへ写す。空は全消去にしない。"""
 
@@ -1810,15 +1834,17 @@ class MessageHandler:
                 return LanguageUpdate(action="reset", mode="reset", state=state, enable_translation=False)
             # 長い文の中のリセット語では消さない。1行で送り直す案内だけ返す
             if is_explicit_language_reset(text):
+                prompt = self._localize_fixed_reply(
+                    one_line_command_prompt(family),
+                    family=family,
+                    instruction_lang=decision.instruction_language,
+                    command_trace=command_trace,
+                )
                 return LanguageUpdate(
                     action="reply",
                     mode="unknown",
                     state=state,
-                    reply=self._with_settings_link(
-                        event.group_id,
-                        one_line_command_prompt(family),
-                        family,
-                    ),
+                    reply=self._with_settings_link(event.group_id, prompt, family),
                 )
             return LanguageUpdate(action="show", mode="show", state=state)
         if op == "reset_all":
@@ -1848,12 +1874,20 @@ class MessageHandler:
         unsupported: Sequence[str],
         *,
         command_trace: _CommandTrace | None,
+        instruction_lang: str = "",
     ) -> bool:
         """設定も翻訳のオンオフも変えず、1行コマンドと設定ページを案内する。"""
 
         notice = unsupported_prompt(unsupported, family)
         prompt = one_line_command_prompt(family)
         body = f"{notice}\n{prompt}" if notice else prompt
+        # ja/zh/ko/th は固定文。それ以外の指示言語には、英語原文を既存の翻訳へ渡す
+        body = self._localize_fixed_reply(
+            body,
+            family=family,
+            instruction_lang=instruction_lang,
+            command_trace=command_trace,
+        )
         self._reply_text(
             event,
             self._with_settings_link(event.group_id, body, family),
