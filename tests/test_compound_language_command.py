@@ -504,6 +504,70 @@ def test_set_then_add_drops_languages_that_were_not_named():
     assert repo.languages == ["ja", "en", "th"]
 
 
+def test_thai_remove_verb_is_not_a_full_replace():
+    """タイ語の削除は置換にしない。日英韓から韓国語を外し、タイ語を足す。"""
+
+    text = "1. ลบภาษาเกาหลี\n2. เพิ่มภาษาไทย"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "add_remove"
+    assert [code for code, _name in command.languages] == ["th"]
+    assert command.remove == ("ko",)
+    repo, _reply, _line = _apply(text, initial=("ja", "en", "ko"), confirm=True)
+    assert repo.languages == ["ja", "en", "th"]
+
+    for phrase in (
+        "1. เอาภาษาเกาหลีออก\n2. เพิ่มภาษาไทย",
+        "1. นำภาษาเกาหลีออก\n2. เพิ่มภาษาไทย",
+        "1. ยกเลิกภาษาเกาหลี\n2. เพิ่มภาษาไทย",
+        "1. ลบภาษาเกาหลีออก\n2. เพิ่มภาษาไทย",
+    ):
+        parsed = read_compound_command(phrase)
+        assert parsed is not None, phrase
+        assert parsed.action == "apply", phrase
+        assert parsed.mode == "add_remove", phrase
+        assert [code for code, _name in parsed.languages] == ["th"], phrase
+        assert parsed.remove == ("ko",), phrase
+
+
+def test_remove_then_add_stays_add_remove_in_each_language():
+    """ja/en/zh/ko の削除動詞は、番号付きでも全体の置換にしない。"""
+
+    samples = (
+        "1. 韓国語を外して\n2. タイ語を追加して",
+        "1. Remove Korean\n2. Add Thai",
+        "1. 去掉韩语\n2. 添加泰语",
+        "1. 한국어 빼 줘\n2. 태국어 추가해 줘",
+    )
+    for text in samples:
+        command = read_compound_command(text)
+        assert command is not None, text
+        assert command.action == "apply", text
+        assert command.mode == "add_remove", text
+        assert command.remove == ("ko",), text
+        assert [code for code, _name in command.languages] == ["th"], text
+
+
+def test_glue_verb_without_a_role_asks_instead_of_replacing():
+    """操作語を外したあとに役割が無い行は、番号付きでも置換しない。"""
+
+    text = "1. รีเซ็ตภาษาอังกฤษ\n2. เพิ่มภาษาไทย"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "ask"
+    repo, _reply, _line = _apply(text, initial=("ja", "en", "ko"))
+    assert repo.languages == ["ja", "en", "ko"]
+    assert repo.replace_called is False
+
+    # 设置 は置換の動詞なので、番号付きの設定のまま
+    named = read_compound_command("1. 设置英语\n2. 添加泰语")
+    assert named is not None
+    assert named.action == "apply"
+    assert named.mode == "replace"
+    assert [code for code, _name in named.languages] == ["en", "th"]
+
+
 def test_numbered_language_lines_stay_sequential_steps():
     command = read_compound_command("1. 日本語\n2. 英語")
     assert command is not None

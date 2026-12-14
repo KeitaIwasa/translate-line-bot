@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from .explicit_language_reset import is_explicit_language_reset, message_is_only_reset
 from .language_mention import EXPLICIT_REPLACE_PATTERN, read_mention
 
+def _nfkc(value: str) -> str:
+    """入力側の NFKC と、パターン側のタイ文字（นำ など）を揃える。"""
+
+    return unicodedata.normalize("NFKC", value)
+
+
 # 手順の言語名を読むときだけ外す接続や動詞。1行コマンドの判定には使わない
 _GLUE = (
     "してください",
@@ -47,14 +53,17 @@ _GLUE = (
     "언어",
     "ภาษา",
     "เพิ่ม",
+    "ยกเลิก",
     "เอา",
     "ออก",
+    "นำ",
     "รีเซ็ต",
     "ลบ",
     "please",
     "and",
     "with",
 )
+_GLUE = tuple(_nfkc(token) for token in _GLUE)
 # 日本語・英語の正規表現に無い、手順1行だけの全消去
 _STEP_RESET = re.compile(
     r"^(?:请|請|좀)?\s*(?:"
@@ -69,10 +78,51 @@ _ADD_STEP = re.compile(
     r"追加|加えて|足して|添加|加上|增加|\badd\b|추가|เพิ่ม",
     re.IGNORECASE,
 )
+# 削除の動詞。_GLUE が先に外す語も、ここにあるものだけを削除にする。
 _REMOVE_STEP = re.compile(
-    r"削除|外して|消して|抜いて|去掉|移除|删除|刪除|\b(?:remove|delete)\b|빼|삭제|제거|เอา.+ออก",
+    _nfkc(
+        r"削除|外して|消して|抜いて|去掉|移除|删除|刪除|"
+        r"\b(?:remove|delete)\b|빼|삭제|제거|"
+        r"ลบ|ยกเลิก|เอา.+?ออก|นำ.+?ออก"
+    ),
     re.IGNORECASE,
 )
+# 置換の印ではないが、手順では「その言語に設定する」意味の語。
+_SET_OPERATION = re.compile(r"设置|設置")
+# 役割が決まらないまま _GLUE が外す操作語。接続詞や言語という名詞は含めない。
+_GLUE_VERBS = (
+    "を追加して",
+    "を削除して",
+    "を外して",
+    "追加して",
+    "削除して",
+    "外して",
+    "추가해 줘",
+    "추가해줘",
+    "빼 줘",
+    "빼줘",
+    "삭제해 줘",
+    "添加",
+    "加上",
+    "增加",
+    "去掉",
+    "移除",
+    "删除",
+    "刪除",
+    "设置",
+    "設置",
+    "추가",
+    "삭제",
+    "제거",
+    "เพิ่ม",
+    "ยกเลิก",
+    "เอา",
+    "ออก",
+    "นำ",
+    "รีเซ็ต",
+    "ลบ",
+)
+_GLUE_VERBS = tuple(_nfkc(token) for token in _GLUE_VERBS)
 _PREAMBLE = re.compile(
     r"メンション|次を送|次の(?:とおり|通り)|コピーして|そのまま送|以下を送|送ってください|"
     r"グループ内で|mention|send the following|copy and (?:send|paste)|as follows|"
@@ -89,36 +139,18 @@ _LINE_PREFIX = re.compile(
     r"^(?:[-*•・]\s*)?(?:step\s*)?(?:\d{1,2}[\.\)）、:]\s*)",
     re.IGNORECASE,
 )
+_SWAP_STEP = re.compile(
+    r"置き換え|入れ替え|変更し|変えて|かえて|换成|換成|改成|替换成|替換成|"
+    r"바꿔|바꾸|변경|교체|대체|\breplace\b|\bchange\b",
+    re.IGNORECASE,
+)
 # 手順1行の中の役割。全体の置換になるのは、置換の動詞がある行と番号付きの行だけ。
 # 動詞も番号も無い言語名は、改行された一覧として1つにまとめる。
 _ROLE_PATTERNS = (
-    (
-        "swap",
-        re.compile(
-            r"置き換え|入れ替え|変更し|変えて|かえて|换成|換成|改成|替换成|替換成|"
-            r"바꿔|바꾸|변경|교체|대체|\breplace\b|\bchange\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "remove",
-        re.compile(
-            r"削除|外して|消して|抜いて|去掉|移除|删除|刪除|"
-            r"\b(?:remove|delete)\b|빼|삭제|제거|เอา.+?ออก",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "add",
-        re.compile(
-            r"追加|加えて|足して|添加|加上|增加|\badd\b|추가|เพิ่ม",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "set",
-        EXPLICIT_REPLACE_PATTERN,
-    ),
+    ("swap", _SWAP_STEP),
+    ("remove", _REMOVE_STEP),
+    ("add", _ADD_STEP),
+    ("set", EXPLICIT_REPLACE_PATTERN),
 )
 _CLAUSE_EDGE = re.compile(
     r"^(?:そして|然后|然後|그리고|แล้ว|and|then|、|,|\s)+|"
@@ -303,7 +335,10 @@ def _classify(line: str, *, numbered: bool = False) -> list[_Step]:  # pylint: d
             kind = "remove"
         elif adding:
             kind = "add"
-        elif numbered or EXPLICIT_REPLACE_PATTERN.search(line):
+        elif _glue_verb_unexplained(line):
+            # 操作語は外れたが、追加・削除・置換のどれか分からない。置換にしない
+            kind = "unsafe"
+        elif numbered or EXPLICIT_REPLACE_PATTERN.search(line) or _SET_OPERATION.search(line):
             # 番号付きの手順、または置換の印。このときだけ行単位の置換
             kind = "set"
         elif roles and roles[0][2] == "swap":
@@ -325,6 +360,18 @@ def _classify(line: str, *, numbered: bool = False) -> list[_Step]:  # pylint: d
     if roles:
         return [_Step("unsafe", text=line)]
     return [_Step("opaque", text=line)]
+
+
+def _glue_verb_unexplained(line: str) -> bool:
+    """_GLUE が外す操作語があるのに、追加・削除・置換・入れ替えのどれでもない。"""
+
+    if not any(token in (line or "") for token in _GLUE_VERBS):
+        return False
+    if _REMOVE_STEP.search(line) or _ADD_STEP.search(line) or _SWAP_STEP.search(line):
+        return False
+    if EXPLICIT_REPLACE_PATTERN.search(line) or _SET_OPERATION.search(line):
+        return False
+    return True
 
 
 def _role_spans(line: str) -> list[tuple[int, int, str]]:
