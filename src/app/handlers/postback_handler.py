@@ -21,6 +21,7 @@ from ...domain.services.destructive_language_confirm import (
     cancel_text,
     commit_confirmed_change,
     consume_confirmation,
+    localize_notice,
     parse_postback,
     result_text,
 )
@@ -111,7 +112,12 @@ class PostbackHandler:
                 )
                 return
             if event.reply_token:
-                self._line.reply_text(event.reply_token, cancel_text(spec.family))
+                notice = localize_notice(
+                    cancel_text(spec.family),
+                    spec.family,
+                    self._interface_translate(),
+                )
+                self._line.reply_text(event.reply_token, notice)
             return
         try:
             status = commit_confirmed_change(self._repo, group_id, issued, spec)

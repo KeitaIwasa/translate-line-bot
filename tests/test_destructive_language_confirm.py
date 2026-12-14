@@ -7,6 +7,7 @@ from src.domain.services.destructive_language_confirm import (
     button_labels,
     confirmation_family,
     current_unix_time,
+    localize_confirmation_copy,
 )
 from src.app.handlers.postback_handler import PostbackHandler
 from tests.destructive_confirm_support import accept_destructive, destructive_postbacks
@@ -148,12 +149,105 @@ def test_confirmation_family_falls_back_for_mixed_and_unknown_text():
     assert confirmation_family("reset", "ja") == "en"
     assert confirmation_family("รีเซ็ต", "en") == "th"
     assert confirmation_family("Hello リセット", "en") == "ja"
-    assert confirmation_family("امسح كل اللغات", "ar") == "en"
-    assert confirmation_family("Efface toutes les langues", "fr") == "en"
+    assert confirmation_family("امسح كل اللغات", "ar") == "ar"
+    assert confirmation_family("Efface toutes les langues", "fr") == "fr"
+    assert confirmation_family("reset", "fr") == "fr"
     assert button_labels("ja") == ("確定", "キャンセル")
     assert button_labels("en") == ("Confirm", "Cancel")
     assert button_labels("th") == ("ยืนยัน", "ยกเลิก")
     assert button_labels("fr") == ("Confirm", "Cancel")
+
+
+class _MarkingTranslator:
+    """区切りで渡した確認文を、言語コード付きの短い文へ置き換える。"""
+
+    def __init__(self):
+        self.languages = []
+
+    def translate(self, text, targets):
+        language = targets[0]
+        self.languages.append(language)
+        if "\n---\n" not in text:
+            return [models.TranslationResult(lang=language, text=f"<{language}>{text}")]
+        parts = text.split("\n---\n")
+        labels = ("title", "body", "yes", "no")
+        translated = [f"<{language}>{labels[index]}" for index in range(len(parts))]
+        return [models.TranslationResult(lang=language, text="\n---\n".join(translated))]
+
+
+def test_unfixed_languages_translate_the_confirmation_card_and_cancel():
+    for language, text in (("fr", "Efface toutes les langues"), ("ar", "امسح كل اللغات")):
+        line = RecordingLineClient()
+        repo = _ClearingRepo(initial=["ja", "en"])
+        handler = _handler(repo, line)
+        translator = _MarkingTranslator()
+        handler._interface_translation = translator
+        decision = _reset_decision(language)
+        assert handler._handle_language_settings(_settings_event(text), decision, text) is True
+        assert repo.reset_called is False
+        assert _labels(line) == [f"<{language}>yes", f"<{language}>no"]
+        assert f"<{language}>body" in (line.last_text or "")
+        assert language in translator.languages
+
+        _label, data, _payload = next(
+            item for item in destructive_postbacks(line) if item[2].get("action") == "cancel"
+        )
+        _tap(line, repo, data, interface_translation=translator)
+        assert repo.reset_called is False
+        assert f"<{language}>" in (line.last_text or "")
+
+    line = RecordingLineClient()
+    repo = _ClearingRepo(initial=["ja", "en"])
+    handler = _handler(repo, line)
+    translator = _MarkingTranslator()
+    handler._interface_translation = translator
+    text = "Efface toutes les langues"
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision("fr"), text) is True
+    _label, data, _payload = next(item for item in destructive_postbacks(line) if item[2].get("action") == "ok")
+    _tap(line, repo, data, interface_translation=translator)
+    assert repo.reset_called is True
+    assert "<fr>" in (line.last_text or "")
+
+
+def test_fixed_confirmation_languages_are_not_translated():
+    translator = _MarkingTranslator()
+    for text, language, labels in (
+        ("リセット", "ja", ["確定", "キャンセル"]),
+        ("reset", "en", ["Confirm", "Cancel"]),
+        ("รีเซ็ตภาษาทั้งหมด", "th", ["ยืนยัน", "ยกเลิก"]),
+    ):
+        line = RecordingLineClient()
+        repo = _ClearingRepo(initial=["ja", "en"])
+        handler = _handler(repo, line)
+        handler._interface_translation = translator
+        assert handler._handle_language_settings(
+            _settings_event(text),
+            _reset_decision(language),
+            text,
+        ) is True
+        assert _labels(line) == labels
+    assert translator.languages == []
+
+
+def test_overlong_translated_buttons_fall_back_to_english():
+    def translate(text, targets):
+        parts = text.split("\n---\n")
+        parts[2] = "O" * 50
+        parts[3] = "N" * 50
+        return [models.TranslationResult(lang=targets[0], text="\n---\n".join(parts))]
+
+    title, body, confirm, cancel = localize_confirmation_copy(
+        "Confirm language change",
+        "This will clear every translation language and turn translation off.",
+        "Confirm",
+        "Cancel",
+        language="fr",
+        translate=translate,
+    )
+    assert title.startswith("Confirm language")
+    assert "clear every translation language" in body
+    assert confirm == "Confirm"
+    assert cancel == "Cancel"
 
 
 def test_add_only_still_saves_without_confirmation():

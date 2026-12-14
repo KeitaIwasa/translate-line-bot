@@ -1802,7 +1802,13 @@ class MessageHandler:
             )
         self._reply_guidance(
             event,
-            confirmation_card(update, family=family, confirm_data=confirm_data, cancel_data=cancel_data),
+            confirmation_card(
+                update,
+                family=family,
+                confirm_data=confirm_data,
+                cancel_data=cancel_data,
+                translate=self._group_copy_translate(),
+            ),
             command_trace=command_trace,
         )
         return True

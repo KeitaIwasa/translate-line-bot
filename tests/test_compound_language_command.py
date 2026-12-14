@@ -270,6 +270,29 @@ def test_unregistered_instruction_language_translates_the_one_line_prompt():
     assert "[vi]send one line" in (line.last_text or "")
 
 
+def test_swap_steps_keep_direction_and_do_not_drop_other_languages():
+    text = "1. 韓国語をタイ語に変えて\n2. 英語を追加して"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "add_remove"
+    assert [code for code, _name in command.languages] == ["th", "en"]
+    assert command.remove == ("ko",)
+
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"), confirm=True)
+    assert repo.languages == ["ja", "en", "th"]
+
+
+def test_unclear_swap_in_steps_does_not_change_settings():
+    text = "1. 英語と日本語を中国語に変えて\n2. タイ語を追加して"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "ask"
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"))
+    assert repo.languages == ["ja", "en", "ko"]
+    assert repo.replace_called is False
+
+
 def test_a_later_set_replaces_earlier_languages():
     text = "1. reset\n2. English and Japanese\n3. French only"
     command = read_compound_command(text)

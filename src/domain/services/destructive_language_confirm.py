@@ -1,7 +1,7 @@
 """言語の全消去・置換・削除は、グループの確認ボタンが押されるまで保存しない。
 
 postback には確認 ID と期限を載せる。期限切れと、同じ ID の再タップは何も変えない。
-案内文の原文は英語。ja / zh / ko / th は固定訳。それ以外は英語に戻す。
+案内文の原文は英語。ja / zh / ko / th は固定訳。それ以外の指示言語は英語原文を翻訳する。
 """
 
 from __future__ import annotations
@@ -13,14 +13,19 @@ import time
 from dataclasses import dataclass
 
 from ...presentation.guidance_cards import destructive_confirm_card
-from ...presentation.rich_message import GuidanceMessage
+from ...presentation.rich_message import (
+    FLEX_BUTTON_LABEL_LIMIT,
+    PLAIN_TEXT_LIMIT,
+    TEXT_COMPONENT_LIMIT,
+    GuidanceMessage,
+    utf16_len,
+)
 from .language_mention import (
     _detect_reply_family,
     language_label,
     selection_prompt,
-    settings_page_line,
+    settings_anytime_sentence,
     setup_confirmation,
-    ui_family,
 )
 from .language_settings_service import LanguageSettingsService
 from .language_update import LanguageUpdate
@@ -30,6 +35,8 @@ logger = logging.getLogger(__name__)
 # 放置した確認ボタンは、この秒数を過ぎたら無効
 CONFIRM_TTL_SECONDS = 30 * 60
 _KIND = "language_destructive"
+_FIXED_FAMILIES = frozenset({"en", "ja", "zh", "ko", "th"})
+_TRANSLATION_DELIMITER = "\n---\n"
 
 
 @dataclass(frozen=True)
@@ -50,12 +57,20 @@ def current_unix_time() -> int:
 
 
 def confirmation_family(text: str, instruction_lang: str = "") -> str:
-    """確認文の言語。投稿の文字を優先し、判別できなければ指示言語、それも無ければ英語。"""
+    """確認文の言語。かな・漢字・ハングル・タイ文字は固定訳。それ以外は指示言語を残す。"""
 
     detected = _detect_reply_family(text or "")
-    if detected in {"ja", "zh", "ko", "th", "en"}:
+    if detected in {"ja", "zh", "ko", "th"}:
         return detected
-    return ui_family(instruction_lang)
+    code = _language_code(instruction_lang)
+    if code in {"ja", "zh", "ko", "th"}:
+        # ラテン文字の依頼は英語のまま。指示言語が日本語でも「reset」は英語
+        return "en" if detected == "en" else code
+    if code and code != "en":
+        return code
+    if detected == "en":
+        return "en"
+    return "en"
 
 
 def is_destructive_language_update(update: LanguageUpdate) -> bool:
@@ -117,7 +132,7 @@ def spec_from_update(
 def confirmation_message(update: LanguageUpdate, *, family: str) -> tuple[str, str]:
     """(本文, 見出し)。何が消えて何が残るかを、依頼者の言語で書く。"""
 
-    resolved = confirmation_family("", family)
+    resolved = _fixed_family(family)
     if update.action == "reset":
         return _RESET_BODY[resolved], _TITLE[resolved]
     removed = _labels(update.removed, resolved)
@@ -140,7 +155,9 @@ def confirmation_message(update: LanguageUpdate, *, family: str) -> tuple[str, s
 
 
 def button_labels(family: str) -> tuple[str, str]:
-    resolved = confirmation_family("", family)
+    """固定訳のラベル。翻訳前の英語原文もここから取る。"""
+
+    resolved = _fixed_family(family)
     return _CONFIRM[resolved], _CANCEL[resolved]
 
 
@@ -297,9 +314,18 @@ def confirmation_card(
     family: str,
     confirm_data: str,
     cancel_data: str,
+    translate=None,
 ) -> GuidanceMessage:
     body, title = confirmation_message(update, family=family)
     confirm_label, cancel_label = button_labels(family)
+    title, body, confirm_label, cancel_label = localize_confirmation_copy(
+        title,
+        body,
+        confirm_label,
+        cancel_label,
+        language=confirmation_family("", family),
+        translate=translate,
+    )
     return destructive_confirm_card(
         body,
         title=title,
@@ -308,6 +334,48 @@ def confirmation_card(
         confirm_data=confirm_data,
         cancel_data=cancel_data,
     )
+
+
+def localize_confirmation_copy(  # pylint: disable=too-many-arguments
+    title: str,
+    body: str,
+    confirm_label: str,
+    cancel_label: str,
+    *,
+    language: str,
+    translate=None,
+) -> tuple[str, str, str, str]:
+    """固定訳の無い言語だけ英語原文を訳す。失敗や長すぎるボタンは英語に戻す。"""
+
+    if language in _FIXED_FAMILIES or not callable(translate):
+        return title, body, confirm_label, cancel_label
+    pieces = _translate_pieces([title, body, confirm_label, cancel_label], language, translate)
+    if pieces is None:
+        return title, body, confirm_label, cancel_label
+    translated_title, translated_body, translated_confirm, translated_cancel = pieces
+    title_too_long = utf16_len(translated_title) > TEXT_COMPONENT_LIMIT
+    body_too_long = utf16_len(translated_body) > TEXT_COMPONENT_LIMIT
+    if title_too_long or body_too_long:
+        return title, body, confirm_label, cancel_label
+    if utf16_len(translated_confirm) > FLEX_BUTTON_LABEL_LIMIT:
+        translated_confirm = confirm_label
+    if utf16_len(translated_cancel) > FLEX_BUTTON_LABEL_LIMIT:
+        translated_cancel = cancel_label
+    return translated_title, translated_body, translated_confirm, translated_cancel
+
+
+def localize_notice(text: str, language: str, translate=None) -> str:
+    """キャンセルとリセット完了。固定訳が無ければ英語原文を訳し、失敗時は英語のまま。"""
+
+    if language in _FIXED_FAMILIES or not callable(translate) or not (text or "").strip():
+        return text
+    pieces = _translate_pieces([text], language, translate)
+    if pieces is None:
+        return text
+    translated = pieces[0]
+    if utf16_len(translated) > PLAIN_TEXT_LIMIT:
+        return text
+    return translated
 
 
 def apply_spec(repo, group_id: str, spec: DestructiveSpec) -> None:
@@ -336,10 +404,22 @@ def apply_spec(repo, group_id: str, spec: DestructiveSpec) -> None:
         _set_enabled(repo, group_id, True, keep_pause=True)
 
 
-def result_text(repo, group_id: str, spec: DestructiveSpec, *, url: str = "", translate=None) -> str:
+def result_text(
+    repo,
+    group_id: str,
+    spec: DestructiveSpec,
+    *,
+    url: str = "",
+    translate=None,
+) -> str:
     if spec.op == "reset":
-        body = _RESET_DONE[confirmation_family("", spec.family)]
-        link = settings_page_line(spec.family, url)
+        language = confirmation_family("", spec.family)
+        fixed = _fixed_family(language)
+        body = localize_notice(_RESET_DONE[fixed], language, translate)
+        sentence = settings_anytime_sentence(fixed)
+        if language not in _FIXED_FAMILIES:
+            sentence = localize_notice(sentence, language, translate)
+        link = f"{sentence}\n{url}" if url else ""
         return f"{body}\n\n{link}" if link else body
     try:
         codes = list(repo.fetch_group_languages(group_id) or [])
@@ -354,7 +434,42 @@ def result_text(repo, group_id: str, spec: DestructiveSpec, *, url: str = "", tr
 
 
 def cancel_text(family: str) -> str:
-    return _CANCELLED[confirmation_family("", family)]
+    return _CANCELLED[_fixed_family(family)]
+
+
+def _fixed_family(family: str) -> str:
+    resolved = confirmation_family("", family)
+    return resolved if resolved in _FIXED_FAMILIES else "en"
+
+
+def _language_code(instruction_lang: str) -> str:
+    code = (instruction_lang or "").strip().lower().replace("_", "-")
+    if not code:
+        return ""
+    return code.split("-", 1)[0]
+
+
+def _translate_pieces(pieces: list[str], language: str, translate) -> tuple[str, ...] | None:
+    joined = _TRANSLATION_DELIMITER.join(pieces)
+    try:
+        results = translate(joined, [language]) or []
+    except Exception:  # pylint: disable=broad-except
+        logger.debug("Failed to translate confirmation copy", exc_info=True)
+        return None
+    text = ""
+    for item in results:
+        lang = _language_code(str(getattr(item, "lang", "") or ""))
+        if lang != _language_code(language):
+            continue
+        text = str(getattr(item, "text", "") or "").strip()
+        if text:
+            break
+    if not text or text == joined.strip():
+        return None
+    parts = [part.strip() for part in text.split(_TRANSLATION_DELIMITER)]
+    if len(parts) != len(pieces) or any(not part for part in parts):
+        return None
+    return tuple(parts)
 
 
 def _spec_from_payload(payload: dict) -> DestructiveSpec | None:

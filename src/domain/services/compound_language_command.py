@@ -135,10 +135,12 @@ class CompoundCommand:
 
 @dataclass(frozen=True)
 class _Step:
-    kind: str  # noise | opaque | reset | set | add | remove | unsupported
+    kind: str  # noise | opaque | unsafe | reset | set | add | remove | swap | unsupported
     languages: tuple[tuple[str, str], ...] = ()
     unsupported: tuple[str, ...] = ()
     text: str = ""
+    swap_from: str = ""
+    swap_to: str = ""
 
 
 def read_compound_command(text: str) -> CompoundCommand | None:
@@ -149,6 +151,8 @@ def read_compound_command(text: str) -> CompoundCommand | None:
         return None
     steps = [_classify(_clean_line(line)) for line in _split_steps(raw)]
     commands = [step for step in steps if step.kind not in {"noise"}]
+    if any(step.kind == "unsafe" for step in commands):
+        return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
     if any(step.kind == "opaque" and is_explicit_language_reset(step.text) for step in commands):
         return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
     folded = _fold([step for step in commands if step.kind != "opaque"])
@@ -170,7 +174,7 @@ def _looks_compound(text: str) -> bool:
     command_lines = 0
     for line in lines:
         kind = _classify(_clean_line(line)).kind
-        if kind in {"reset", "set", "add", "remove", "unsupported"}:
+        if kind in {"reset", "set", "add", "remove", "unsupported", "swap", "unsafe"}:
             command_lines += 1
     return command_lines >= 2
 
@@ -203,7 +207,7 @@ def _clean_line(line: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" \t\"'「」『』")
 
 
-def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements
+def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements,too-many-branches
     if not line:
         return _Step("noise")
     if _is_preamble(line) and not _languages_in(line):
@@ -211,6 +215,17 @@ def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements
     if message_is_only_reset(line) or _STEP_RESET.match(_squeeze_step(line)):
         return _Step("reset", text=line)
     parsed = _read_languages(line)
+    if parsed.kind == "swap_unclear":
+        return _Step("unsafe", text=line)
+    if parsed.kind == "languages" and parsed.mode == "swap" and parsed.swap_from and parsed.swap_to:
+        return _Step(
+            "swap",
+            languages=parsed.languages,
+            unsupported=parsed.unsupported,
+            text=line,
+            swap_from=parsed.swap_from,
+            swap_to=parsed.swap_to,
+        )
     if parsed.kind == "languages" and parsed.languages:
         reset_word = is_explicit_language_reset(line)
         removing = _REMOVE_STEP.search(line) and not _ADD_STEP.search(line) and not reset_word
@@ -297,7 +312,7 @@ def _union(groups: list[tuple[tuple[str, str], ...]]) -> tuple[tuple[str, str], 
     return tuple(merged)
 
 
-def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
+def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements,too-many-locals
     steps: list[_Step],
 ) -> CompoundCommand | None:
     """手順は入力順に畳む。置換はそれまでの集合を捨て、後の削除は先の追加を取り消す。"""
@@ -358,6 +373,23 @@ def _fold(  # pylint: disable=too-many-return-statements,too-many-branches,too-m
                     add_pairs.pop(code, None)
                     if code not in remove_codes:
                         remove_codes.append(code)
+            continue
+        if step.kind == "swap":
+            # 向き付きの入れ替え。両言語を残す置換にはしない
+            saw_edit = True
+            destination = next(
+                (pair for pair in step.languages if pair[0] == step.swap_to),
+                (step.swap_to, ""),
+            )
+            if replacing:
+                _drop_from_sets({step.swap_from})
+                sets.append((destination,))
+            else:
+                add_pairs.pop(step.swap_from, None)
+                if step.swap_from not in remove_codes:
+                    remove_codes.append(step.swap_from)
+                remove_codes = [item for item in remove_codes if item != step.swap_to]
+                add_pairs[step.swap_to] = destination
 
     unique_unsupported = tuple(dict.fromkeys(name for name in unsupported if name))
     if replacing:
