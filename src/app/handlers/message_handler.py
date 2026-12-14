@@ -462,6 +462,7 @@ class MessageHandler:
             language_pref_service,
             interface_translation,
             max_group_languages,
+            bot_mention_name=self._bot_mention_name,
         )
         self._private_chat_support = private_chat_support_service
         self._executor = executor or ThreadPoolExecutor(max_workers=4)
@@ -899,6 +900,7 @@ class MessageHandler:
             unsupported=parsed.unsupported,
             swap_from=parsed.swap_from,
             swap_to=parsed.swap_to,
+            bot_name=self._bot_mention_name,
         )
         # 削除や不明を置換として保存しない。propose へ落とすと、また言語として読まれる
         return self._dispatch_language_update(
@@ -1574,9 +1576,19 @@ class MessageHandler:
             text, button_family = self._copy_for_group_languages(
                 event.group_id,
                 family,
-                english=settings_help_prompt(labels("en"), family="en", limit=limit),
+                english=settings_help_prompt(
+                    labels("en"),
+                    family="en",
+                    limit=limit,
+                    bot_name=self._bot_mention_name,
+                ),
                 static={
-                    name: settings_help_prompt(labels(name), family=name, limit=limit)
+                    name: settings_help_prompt(
+                        labels(name),
+                        family=name,
+                        limit=limit,
+                        bot_name=self._bot_mention_name,
+                    )
                     for name in ("ja", "zh", "ko", "th")
                 },
             )
@@ -1591,8 +1603,11 @@ class MessageHandler:
             text, button_family = self._copy_for_group_languages(
                 event.group_id,
                 family,
-                english=howto_prompt(family="en"),
-                static={name: howto_prompt(family=name) for name in ("ja", "zh", "ko", "th")},
+                english=howto_prompt(family="en", bot_name=self._bot_mention_name),
+                static={
+                    name: howto_prompt(family=name, bot_name=self._bot_mention_name)
+                    for name in ("ja", "zh", "ko", "th")
+                },
             )
             self._reply_guidance(
                 event,
@@ -1691,6 +1706,7 @@ class MessageHandler:
                 family=family,
                 kind="languages",
                 unsupported=compound.unsupported,
+                bot_name=self._bot_mention_name,
             )
             return self._dispatch_language_update(
                 event,
@@ -1710,7 +1726,11 @@ class MessageHandler:
                 return True
             self._reply_text(
                 event,
-                self._with_settings_link(event.group_id, enrollment_prompt(family), family),
+                self._with_settings_link(
+                    event.group_id,
+                    enrollment_prompt(family, self._bot_mention_name),
+                    family,
+                ),
                 command_trace=command_trace,
             )
             return True
@@ -1727,6 +1747,7 @@ class MessageHandler:
                 unsupported=parsed.unsupported,
                 swap_from=parsed.swap_from,
                 swap_to=parsed.swap_to,
+                bot_name=self._bot_mention_name,
             )
             return self._dispatch_language_update(
                 event,
@@ -1851,7 +1872,7 @@ class MessageHandler:
             # 長い文の中のリセット語では消さない。1行で送り直す案内だけ返す
             if is_explicit_language_reset(text):
                 prompt = self._localize_fixed_reply(
-                    one_line_command_prompt(family),
+                    one_line_command_prompt(family, self._bot_mention_name),
                     family=family,
                     instruction_lang=decision.instruction_language,
                     command_trace=command_trace,
@@ -1881,6 +1902,7 @@ class MessageHandler:
             limit=limit,
             family=family,
             kind="languages",
+            bot_name=self._bot_mention_name,
         )
 
     def _reply_unchanged_language_prompt(
@@ -1895,7 +1917,7 @@ class MessageHandler:
         """設定も翻訳のオンオフも変えず、1行コマンドと設定ページを案内する。"""
 
         notice = unsupported_prompt(unsupported, family)
-        prompt = one_line_command_prompt(family)
+        prompt = one_line_command_prompt(family, self._bot_mention_name)
         body = f"{notice}\n{prompt}" if notice else prompt
         # ja/zh/ko/th は固定文。それ以外の指示言語には、英語原文を既存の翻訳へ渡す
         body = self._localize_fixed_reply(

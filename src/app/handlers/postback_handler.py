@@ -51,9 +51,11 @@ class PostbackHandler:
         interface_translation: InterfaceTranslationService | None = None,
         subscription_service: SubscriptionService | None = None,
         language_settings_service: LanguageSettingsService | None = None,
+        bot_mention_name: str = "",
     ) -> None:
         self._line = line_client
         self._repo = repo
+        self._bot_mention_name = bot_mention_name
         self._max_group_languages = max_group_languages
         self._interface_translation = interface_translation
         self._subscription_service = subscription_service or SubscriptionService(repo, "", "")
@@ -62,6 +64,7 @@ class PostbackHandler:
             preference_analyzer=None,  # type: ignore[arg-type]
             interface_translation=interface_translation or InterfaceTranslationService(None),  # type: ignore[arg-type]
             max_group_languages=max_group_languages,
+            bot_mention_name=bot_mention_name,
         )
 
     def handle(self, event: models.PostbackEvent) -> None:
@@ -218,8 +221,11 @@ class PostbackHandler:
         family = menu_family(codes)
         url = self._language_settings_url(event.group_id, family)
         if action == "help":
-            english = howto_prompt(family="en")
-            static = {name: howto_prompt(family=name) for name in ("ja", "zh", "ko", "th")}
+            english = howto_prompt(family="en", bot_name=self._bot_mention_name)
+            static = {
+                name: howto_prompt(family=name, bot_name=self._bot_mention_name)
+                for name in ("ja", "zh", "ko", "th")
+            }
         else:
             english = current_languages_base_text(records)
             static = {

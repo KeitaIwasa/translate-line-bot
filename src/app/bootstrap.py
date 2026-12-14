@@ -61,6 +61,7 @@ def build_dispatcher() -> Dispatcher:
         language_pref_service,
         interface_translation,
         settings.max_group_languages,
+        bot_mention_name=settings.bot_mention_name,
     )
     translation_flow_service = TranslationFlowService(
         repo,
@@ -117,6 +118,7 @@ def build_dispatcher() -> Dispatcher:
         interface_translation=interface_translation,
         subscription_service=subscription_service,
         language_settings_service=lang_settings_service,
+        bot_mention_name=settings.bot_mention_name,
     )
     join_handler = JoinHandler(
         line_client,

@@ -79,6 +79,7 @@ def decide_language_update(
     unsupported: Sequence[str] = (),
     swap_from: str = "",
     swap_to: str = "",
+    bot_name: str = "",
 ) -> LanguageUpdate:
     """初回設定、既存グループ、ウェブの置換が同じ表を使う。
 
@@ -96,6 +97,7 @@ def decide_language_update(
         unsupported=unsupported,
         swap_from=swap_from,
         swap_to=swap_to,
+        bot_name=bot_name,
     )
     if not (update.reply or "").strip():
         raise ValueError("language update has no user-facing reply")
@@ -114,6 +116,7 @@ def _decide_language_update(
     unsupported: Sequence[str],
     swap_from: str,
     swap_to: str,
+    bot_name: str,
 ) -> LanguageUpdate:
     canonical = normalize_language_mode(mode)
     current_pairs = _pairs(current)
@@ -125,7 +128,7 @@ def _decide_language_update(
     names = _names(current_pairs, requested_pairs)
 
     if kind == "nonlinguistic":
-        return _reply(canonical, state, unrecognized_prompt(family), page_error="unrecognized")
+        return _reply(canonical, state, unrecognized_prompt(family, bot_name), page_error="unrecognized")
     if kind == "translate_all":
         return _reply(
             canonical,
@@ -145,11 +148,12 @@ def _decide_language_update(
             kind=kind,
             swap_from=swap_from,
             swap_to=swap_to,
+            bot_name=bot_name,
         )
     if kind != "languages":
-        return _reply(canonical, state, unrecognized_prompt(family), page_error="unrecognized")
+        return _reply(canonical, state, unrecognized_prompt(family, bot_name), page_error="unrecognized")
     if canonical == "unknown":
-        return _reply("unknown", state, unrecognized_prompt(family), page_error="unrecognized")
+        return _reply("unknown", state, unrecognized_prompt(family, bot_name), page_error="unrecognized")
     if canonical not in _MODES:
         raise ValueError(f"unknown language mode: {canonical}")
 
@@ -167,7 +171,7 @@ def _decide_language_update(
         missing = _remove_missing(current_codes, requested_pairs)
         if missing is not None:
             if not missing:
-                return _reply("remove", state, unrecognized_prompt(family), page_error="unrecognized")
+                return _reply("remove", state, unrecognized_prompt(family, bot_name), page_error="unrecognized")
             return _reply(
                 "remove",
                 state,
@@ -184,12 +188,16 @@ def _decide_language_update(
         return _reply(
             "add_remove",
             state,
-            swap_clarify_prompt(_code_labels(current_codes, names, family), family=family),
+            swap_clarify_prompt(
+                _code_labels(current_codes, names, family),
+                family=family,
+                bot_name=bot_name,
+            ),
             page_error="clarify",
         )
 
     if canonical == "replace" and not requested_pairs:
-        return _reply(canonical, state, enrollment_prompt(family), page_error="empty")
+        return _reply(canonical, state, enrollment_prompt(family, bot_name), page_error="empty")
 
     projected = _project(canonical, current_codes, requested_pairs, remove)
     result = tuple((code, names.get(code, "")) for code in projected)
@@ -275,11 +283,17 @@ def _decide_swap(
     kind: str,
     swap_from: str,
     swap_to: str,
+    bot_name: str,
 ) -> LanguageUpdate:
     """外す言語と入れる言語が決まっているときだけ保存する。逆向きには直さない。"""
 
     current_labels = _code_labels(current_codes, names, family)
-    clarify = _reply("swap", state, swap_clarify_prompt(current_labels, family=family), page_error="clarify")
+    clarify = _reply(
+        "swap",
+        state,
+        swap_clarify_prompt(current_labels, family=family, bot_name=bot_name),
+        page_error="clarify",
+    )
     source = (swap_from or "").strip().lower()
     target = (swap_to or "").strip().lower()
     current_set = set(current_codes)

@@ -513,6 +513,16 @@ def is_howto_loop(text: str) -> bool:
     return _HOWTO_LOOP.search(stripped) is not None
 
 
+def copyable_command(command: str, bot_name: str = "") -> str:
+    """グループへ貼る1行。テキスト上のコマンドは @名前 があるときだけ実行される。"""
+
+    name = " ".join((bot_name or "").split())
+    body = " ".join((command or "").split())
+    if not name or not body:
+        return body
+    return f"@{name} {body}"
+
+
 def ui_family(code: str) -> str:
     """固定文の言語。ja/zh/ko/th 以外は英語の原文を返し、翻訳は呼び出し側が行う。"""
 
@@ -862,29 +872,32 @@ def setup_confirmation(
     )
 
 
-def need_both_languages_prompt(names: Sequence[str], *, family: str) -> str:
+def need_both_languages_prompt(names: Sequence[str], *, family: str, bot_name: str = "") -> str:
     """片側だけだと双方向に訳せない。保存せず、もう一方を聞く。"""
 
     shown = [name for name in names if name]
     named = shown[0] if len(shown) == 1 else ""
     if family == "ja":
         head = f"{named}は受け取ったよ。" if named else ""
-        body = "双方向に訳すには、あなたの言語も必要だよ。\n例: 英語と日本語"
+        body = "双方向に訳すには、あなたの言語も必要だよ。\n例: " + copyable_command("英語と日本語", bot_name)
         return f"{head}\n{body}" if head else body
     if family == "zh":
         head = f"已收到{named}。" if named else ""
-        body = "双向翻译需要你的语言。\n例如：英语和日语"
+        body = "双向翻译需要你的语言。\n例如：" + copyable_command("英语和日语", bot_name)
         return f"{head}\n{body}" if head else body
     if family == "ko":
         head = f"{named}는 받았어." if named else ""
-        body = "양방향으로 번역하려면 네 언어도 필요해.\n예: 영어랑 일본어"
+        body = "양방향으로 번역하려면 네 언어도 필요해.\n예: " + copyable_command("영어랑 일본어", bot_name)
         return f"{head}\n{body}" if head else body
     if family == "th":
         head = f"ได้รับ {named} แล้ว" if named else ""
-        body = "การแปลสองทางต้องมีภาษาของคุณด้วย\nเช่น อังกฤษกับญี่ปุ่น"
+        body = "การแปลสองทางต้องมีภาษาของคุณด้วย\nเช่น " + copyable_command("อังกฤษกับญี่ปุ่น", bot_name)
         return f"{head}\n{body}" if head else body
     head = f"I got {named}." if named else ""
-    body = "Two-way translation needs your language too.\nExample: English and Japanese"
+    body = "Two-way translation needs your language too.\nExample: " + copyable_command(
+        "English and Japanese",
+        bot_name,
+    )
     return f"{head}\n{body}" if head else body
 
 
@@ -1080,7 +1093,7 @@ def _web_settings_line(pairs: Sequence[tuple[str, str]], family: str) -> str:
     return f"{head}: {_english_join(names)}." if names else f"{head}."
 
 
-def settings_help_prompt(current: Sequence[str], *, family: str, limit: int) -> str:
+def settings_help_prompt(current: Sequence[str], *, family: str, limit: int, bot_name: str = "") -> str:
     """言語設定の変更、のように案内文そのものが来たとき。"""
 
     labels = [label for label in current if label]
@@ -1089,21 +1102,35 @@ def settings_help_prompt(current: Sequence[str], *, family: str, limit: int) -> 
         return (
             f"{head}\n"
             "\n"
-            "変えるときは、メンションして送ってね。\n"
-            "例:\n"
-            "英語と日本語にして\n"
-            "タイ語を追加して\n"
-            "韓国語を外して"
+            "変えるときは、この1行を送ってね。\n"
+            f"{copyable_command('英語と日本語にして', bot_name)}\n"
+            f"{copyable_command('タイ語を追加して', bot_name)}\n"
+            f"{copyable_command('韓国語を外して', bot_name)}"
         )
     if family == "zh":
         head = f"现在的翻译语言是{'、'.join(labels)}。" if labels else "还没有设置翻译语言。"
-        return f"{head}\n\n要改的话，提我并发送：\n英语和日语\n添加泰语\n去掉韩语"
+        return (
+            f"{head}\n\n要改的话，发送这一行：\n"
+            f"{copyable_command('英语和日语', bot_name)}\n"
+            f"{copyable_command('添加泰语', bot_name)}\n"
+            f"{copyable_command('去掉韩语', bot_name)}"
+        )
     if family == "ko":
         head = f"지금 번역 언어는 {', '.join(labels)}야." if labels else "아직 번역 언어가 없어."
-        return f"{head}\n\n바꾸려면 멘션해서 보내 줘.\n영어랑 일본어로 해 줘\n태국어 추가해 줘\n한국어 빼 줘"
+        return (
+            f"{head}\n\n바꾸려면 이 한 줄을 보내 줘.\n"
+            f"{copyable_command('영어랑 일본어로 해 줘', bot_name)}\n"
+            f"{copyable_command('태국어 추가해 줘', bot_name)}\n"
+            f"{copyable_command('한국어 빼 줘', bot_name)}"
+        )
     if family == "th":
         head = f"ภาษาตอนนี้คือ {', '.join(labels)}" if labels else "ยังไม่ได้ตั้งภาษาแปล"
-        return f"{head}\n\nจะเปลี่ยน ให้เมนชันแล้วส่ง เช่น\nอังกฤษกับญี่ปุ่น\nเพิ่มไทย\nเอากาหลีออก"
+        return (
+            f"{head}\n\nจะเปลี่ยน ส่งบรรทัดนี้\n"
+            f"{copyable_command('อังกฤษกับญี่ปุ่น', bot_name)}\n"
+            f"{copyable_command('เพิ่มไทย', bot_name)}\n"
+            f"{copyable_command('เอากาหลีออก', bot_name)}"
+        )
     head = (
         f"Current translation languages: {_english_join(labels)}."
         if labels
@@ -1112,40 +1139,54 @@ def settings_help_prompt(current: Sequence[str], *, family: str, limit: int) -> 
     return (
         f"{head}\n"
         "\n"
-        "To change them, mention me and send one of these:\n"
-        "English and Japanese\n"
-        "Add Thai\n"
-        "Remove Korean\n"
+        "To change them, send one of these lines:\n"
+        f"{copyable_command('English and Japanese', bot_name)}\n"
+        f"{copyable_command('Add Thai', bot_name)}\n"
+        f"{copyable_command('Remove Korean', bot_name)}\n"
         f"You can set up to {limit}."
     )
 
 
-def howto_prompt(*, family: str) -> str:
+def howto_prompt(*, family: str, bot_name: str = "") -> str:
     """使い方。初回設定だけでなく、メンションで言語を変える例も入れる。"""
 
     if family == "ja":
         return (
             "グループにメッセージを送ると、設定した言語へ翻訳するよ。\n"
             "\n"
-            "言語を変えるときは、メンションして送ってね。\n"
-            "例:\n"
-            "英語と日本語にして\n"
-            "タイ語を追加して\n"
-            "韓国語を外して"
+            "言語を変えるときは、この1行を送ってね。\n"
+            f"{copyable_command('英語と日本語にして', bot_name)}\n"
+            f"{copyable_command('タイ語を追加して', bot_name)}\n"
+            f"{copyable_command('韓国語を外して', bot_name)}"
         )
     if family == "zh":
-        return "在群里发消息，我会译成已设置的语言。\n\n要改语言，提我并发送：\n英语和日语\n添加泰语\n去掉韩语"
+        return (
+            "在群里发消息，我会译成已设置的语言。\n\n要改语言，发送这一行：\n"
+            f"{copyable_command('英语和日语', bot_name)}\n"
+            f"{copyable_command('添加泰语', bot_name)}\n"
+            f"{copyable_command('去掉韩语', bot_name)}"
+        )
     if family == "ko":
-        return "그룹에 메시지를 보내면, 설정한 언어로 번역해.\n\n언어를 바꿀 때는 멘션해서 보내 줘.\n영어랑 일본어로 해 줘\n태국어 추가해 줘\n한국어 빼 줘"
+        return (
+            "그룹에 메시지를 보내면, 설정한 언어로 번역해.\n\n언어를 바꿀 때는 이 한 줄을 보내 줘.\n"
+            f"{copyable_command('영어랑 일본어로 해 줘', bot_name)}\n"
+            f"{copyable_command('태국어 추가해 줘', bot_name)}\n"
+            f"{copyable_command('한국어 빼 줘', bot_name)}"
+        )
     if family == "th":
-        return "ส่งข้อความในกลุ่ม แล้วฉันจะแปลเป็นภาษาที่ตั้งไว้\n\nจะเปลี่ยนภาษา ให้เมนชันแล้วส่ง เช่น\nอังกฤษกับญี่ปุ่น\nเพิ่มไทย\nเอากาหลีออก"
+        return (
+            "ส่งข้อความในกลุ่ม แล้วฉันจะแปลเป็นภาษาที่ตั้งไว้\n\nจะเปลี่ยนภาษา ส่งบรรทัดนี้\n"
+            f"{copyable_command('อังกฤษกับญี่ปุ่น', bot_name)}\n"
+            f"{copyable_command('เพิ่มไทย', bot_name)}\n"
+            f"{copyable_command('เอากาหลีออก', bot_name)}"
+        )
     return (
         "Send a message in the group and I'll translate it into the languages you set.\n"
         "\n"
-        "To change languages, mention me and send one of these:\n"
-        "English and Japanese\n"
-        "Add Thai\n"
-        "Remove Korean"
+        "To change languages, send one of these lines:\n"
+        f"{copyable_command('English and Japanese', bot_name)}\n"
+        f"{copyable_command('Add Thai', bot_name)}\n"
+        f"{copyable_command('Remove Korean', bot_name)}"
     )
 
 
@@ -1289,32 +1330,40 @@ def _detect_reply_family(text: str) -> str:
     return ""
 
 
-def one_line_command_prompt(family: str) -> str:
+def one_line_command_prompt(family: str, bot_name: str = "") -> str:
     """複数手順や長い貼り付けでは設定を変えず、1行の送り方を案内する。原文は英語。"""
 
     if family == "ja":
-        return "設定は変えていないよ。1行で送ってね。\n例: 英語と日本語にして"
+        example = copyable_command("英語と日本語にして", bot_name)
+        return f"設定は変えていないよ。1行で送ってね。\n例: {example}"
     if family == "zh":
-        return "设置没有改。请用一行发送。\n例如：英语和日语"
+        example = copyable_command("英语和日语", bot_name)
+        return f"设置没有改。请用一行发送。\n例如：{example}"
     if family == "ko":
-        return "설정은 바꾸지 않았어. 한 줄로 보내 줘.\n예: 영어랑 일본어"
+        example = copyable_command("영어랑 일본어", bot_name)
+        return f"설정은 바꾸지 않았어. 한 줄로 보내 줘.\n예: {example}"
     if family == "th":
-        return "ยังไม่ได้เปลี่ยนการตั้งค่า ส่งมาบรรทัดเดียว\nเช่น อังกฤษกับญี่ปุ่น"
-    return "I didn't change the settings. Send one line.\nExample: English and Japanese"
+        example = copyable_command("อังกฤษกับญี่ปุ่น", bot_name)
+        return f"ยังไม่ได้เปลี่ยนการตั้งค่า ส่งมาบรรทัดเดียว\nเช่น {example}"
+    example = copyable_command("English and Japanese", bot_name)
+    return f"I didn't change the settings. Send one line.\nExample: {example}"
 
 
-def enrollment_prompt(family: str) -> str:
+def enrollment_prompt(family: str, bot_name: str = "") -> str:
     """言語が読めなかったとき。失敗ではなく、設定の案内。"""
 
     if family == "ja":
-        return "翻訳したい言語を教えてね。\n例: 英語と日本語"
+        return "翻訳したい言語を教えてね。\n例: " + copyable_command("英語と日本語", bot_name)
     if family == "zh":
-        return "告诉我要翻译的语言。\n例如：英语和日语"
+        return "告诉我要翻译的语言。\n例如：" + copyable_command("英语和日语", bot_name)
     if family == "ko":
-        return "번역할 언어를 알려 줘.\n예: 영어랑 일본어"
+        return "번역할 언어를 알려 줘.\n예: " + copyable_command("영어랑 일본어", bot_name)
     if family == "th":
-        return "บอกภาษาที่อยากให้แปล\nเช่น อังกฤษกับญี่ปุ่น"
-    return "Tell me the languages you want translated.\nExample: English and Japanese"
+        return "บอกภาษาที่อยากให้แปล\nเช่น " + copyable_command("อังกฤษกับญี่ปุ่น", bot_name)
+    return "Tell me the languages you want translated.\nExample: " + copyable_command(
+        "English and Japanese",
+        bot_name,
+    )
 
 
 def language_not_in_group_prompt(missing: Sequence[str], current: Sequence[str], *, family: str) -> str:
@@ -1339,24 +1388,39 @@ def language_not_in_group_prompt(missing: Sequence[str], current: Sequence[str],
     return f"{missing_text} {verb} set.\n{current_line}"
 
 
-def swap_clarify_prompt(current: Sequence[str], *, family: str) -> str:
+def swap_clarify_prompt(current: Sequence[str], *, family: str, bot_name: str = "") -> str:
     """置換の向きが文面か今の設定と合わないとき。推測して入れ替えない。"""
 
     current_text = _join_labels(current, family)
     if family == "ja":
         current_line = f"今の翻訳言語は{current_text}だよ。\n" if current_text else ""
-        return f"どちらを外して、どちらを入れる？\n{current_line}例: 英語を中国語に変えて"
+        return (
+            f"どちらを外して、どちらを入れる？\n{current_line}例: "
+            + copyable_command("英語を中国語に変えて", bot_name)
+        )
     if family == "zh":
         current_line = f"现在的翻译语言是{current_text}。\n" if current_text else ""
-        return f"要换掉哪一种，换成哪一种？\n{current_line}例如：把英语换成中文"
+        return (
+            f"要换掉哪一种，换成哪一种？\n{current_line}例如："
+            + copyable_command("把英语换成中文", bot_name)
+        )
     if family == "ko":
         current_line = f"지금 번역 언어는 {current_text}야.\n" if current_text else ""
-        return f"어떤 언어를 빼고, 어떤 언어로 바꿀까?\n{current_line}예: 영어를 중국어로 바꿔"
+        return (
+            f"어떤 언어를 빼고, 어떤 언어로 바꿀까?\n{current_line}예: "
+            + copyable_command("영어를 중국어로 바꿔", bot_name)
+        )
     if family == "th":
         current_line = f"ภาษาตอนนี้คือ {current_text}\n" if current_text else ""
-        return f"จะเอาภาษาไหนออก แล้วใส่ภาษาอะไร?\n{current_line}เช่น เปลี่ยนอังกฤษเป็นจีน"
+        return (
+            f"จะเอาภาษาไหนออก แล้วใส่ภาษาอะไร?\n{current_line}เช่น "
+            + copyable_command("เปลี่ยนอังกฤษเป็นจีน", bot_name)
+        )
     current_line = f"Current languages: {current_text}.\n" if current_text else ""
-    return f"Which language should I replace, and with what?\n{current_line}Example: change English to Chinese"
+    return (
+        f"Which language should I replace, and with what?\n{current_line}Example: "
+        + copyable_command("change English to Chinese", bot_name)
+    )
 
 
 def _join_labels(labels: Sequence[str], family: str) -> str:
@@ -1384,16 +1448,19 @@ def no_languages_yet_prompt(family: str) -> str:
     return "No translation languages are set yet."
 
 
-def unrecognized_prompt(family: str) -> str:
+def unrecognized_prompt(family: str, bot_name: str = "") -> str:
     if family == "ja":
-        return "言語が読み取れなかったよ。\n例: 日本語、英語、韓国語"
+        return "言語が読み取れなかったよ。\n例: " + copyable_command("日本語、英語、韓国語", bot_name)
     if family == "zh":
-        return "没看懂要哪种语言。\n例如：日语、英语、韩语"
+        return "没看懂要哪种语言。\n例如：" + copyable_command("日语、英语、韩语", bot_name)
     if family == "ko":
-        return "어떤 언어인지 모르겠어.\n예: 일본어, 영어, 한국어"
+        return "어떤 언어인지 모르겠어.\n예: " + copyable_command("일본어, 영어, 한국어", bot_name)
     if family == "th":
-        return "อ่านภาษาที่ต้องการไม่ออก\nเช่น ญี่ปุ่น อังกฤษ เกาหลี"
-    return "I couldn't tell which languages you meant.\nExample: English, Japanese, Korean"
+        return "อ่านภาษาที่ต้องการไม่ออก\nเช่น " + copyable_command("ญี่ปุ่น อังกฤษ เกาหลี", bot_name)
+    return "I couldn't tell which languages you meant.\nExample: " + copyable_command(
+        "English, Japanese, Korean",
+        bot_name,
+    )
 
 
 def _english_join(names: Sequence[str]) -> str:

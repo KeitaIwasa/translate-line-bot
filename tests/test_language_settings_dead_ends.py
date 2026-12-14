@@ -196,8 +196,7 @@ def test_settings_menu_label_without_languages_does_not_dead_end():
 
     reply = handler._line.last_text or ""
     assert "まだ設定されていません" in reply
-    assert "メンションして" in reply
-    assert "英語と日本語にして" in reply
+    assert "@KOTORI 英語と日本語にして" in reply
 
 
 def test_howto_answers_immediately_with_mention_examples():
@@ -211,8 +210,7 @@ def test_howto_answers_immediately_with_mention_examples():
 
     reply = handler._line.last_text or ""
     assert "使い方を教えてと送って" not in reply
-    assert "メンションして" in reply
-    assert "タイ語を追加して" in reply
+    assert "@KOTORI タイ語を追加して" in reply
     assert "グループにメッセージを送ると" in reply
     assert router.calls == 0
     assert repo.enabled == []

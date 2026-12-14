@@ -24,8 +24,9 @@ def test_support_prompt_asks_for_one_copyable_command():
     assert "1メッセージにつき1行" in prompt
     assert "メンションして次を送ってください" in prompt
     assert "番号付きの手順と箇条書きは、1項目を1行にすること" not in prompt
-    assert "日本語と英語にして" in prompt
-    assert "English and Japanese" in prompt
+    assert "@KOTORI - AI翻訳 日本語と英語にして" in prompt
+    assert "@KOTORI - AI翻訳 English and Japanese" in prompt
+    assert "ボット名や @KOTORI は付けない" not in prompt
     assert "英语和日语" in prompt
     assert "영어랑 일본어" in prompt
     assert "อังกฤษกับญี่ปุ่น" in prompt
