@@ -163,6 +163,43 @@ def issue_confirmation_id(repo, group_id: str) -> str:
     return issued
 
 
+def commit_confirmed_change(repo, group_id: str, issued_id: str, spec: DestructiveSpec) -> str:
+    """確認の消費と保存をまとめて行う。保存に失敗したら確認は未使用のまま戻る。"""
+
+    applier = getattr(repo, "try_apply_destructive_change", None)
+    if callable(applier):
+        result = applier(
+            group_id,
+            issued_id,
+            op=spec.op,
+            languages=[(code, "") for code in spec.languages],
+            add=[(code, "") for code in spec.add],
+            remove=list(spec.remove),
+            enable=spec.enable,
+        )
+        status = getattr(result, "status", None)
+        if status in {"applied", "duplicate", "stale"}:
+            return status
+        return "applied" if result else "duplicate"
+    status = consume_confirmation(repo, group_id, issued_id)
+    if status != "applied":
+        return status
+    try:
+        apply_spec(repo, group_id, spec)
+    except Exception:  # pylint: disable=broad-except
+        _release_memory_claim(repo, issued_id)
+        raise
+    return "applied"
+
+
+def _release_memory_claim(repo, issued_id: str) -> None:
+    """プロセス内 ID の消費を戻す。DB の確認はトランザクションのロールバックに任せる。"""
+
+    if getattr(repo, "_destructive_issued", None) != issued_id:
+        return
+    setattr(repo, "_destructive_used", False)
+
+
 def consume_confirmation(repo, group_id: str, issued_id: str) -> str:
     """applied / duplicate / stale。applied のときだけ続けて保存する。"""
 
@@ -299,7 +336,7 @@ def apply_spec(repo, group_id: str, spec: DestructiveSpec) -> None:
         _set_enabled(repo, group_id, True, keep_pause=True)
 
 
-def result_text(repo, group_id: str, spec: DestructiveSpec, *, url: str = "") -> str:
+def result_text(repo, group_id: str, spec: DestructiveSpec, *, url: str = "", translate=None) -> str:
     if spec.op == "reset":
         body = _RESET_DONE[confirmation_family("", spec.family)]
         link = settings_page_line(spec.family, url)
@@ -313,7 +350,7 @@ def result_text(repo, group_id: str, spec: DestructiveSpec, *, url: str = "") ->
         labels = [language_label(code, spec.family) for code in codes if code]
         return selection_prompt(labels, family=spec.family, limit=spec.limit)
     pairs = [(code, "") for code in codes if code]
-    return setup_confirmation(pairs, url=url)
+    return setup_confirmation(pairs, url=url, translate=translate)
 
 
 def cancel_text(family: str) -> str:

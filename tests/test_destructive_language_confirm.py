@@ -1,5 +1,7 @@
 """言語を消す操作は、グループの確認ボタンまで保存しない。"""
 
+import pytest
+
 from src.domain import models
 from src.domain.services.destructive_language_confirm import (
     button_labels,
@@ -159,3 +161,73 @@ def test_add_only_still_saves_without_confirmation():
     assert repo.languages == ["ja", "en", "th"]
     assert "確定" not in reply
     assert "Confirm" not in reply
+
+
+def _tap(line, repo, data, *, interface_translation=None):
+    PostbackHandler(line, repo, interface_translation=interface_translation).handle(
+        models.PostbackEvent(
+            event_type="postback",
+            reply_token="token",
+            group_id="G",
+            user_id="U",
+            sender_type="group",
+            timestamp=0,
+            data=data,
+        )
+    )
+
+
+def test_failed_save_leaves_the_confirmation_reusable():
+    class _FlakyRepo(_ClearingRepo):
+        def __init__(self, initial):
+            super().__init__(initial=initial)
+            self.failures_left = 1
+
+        def replace_group_languages(self, group_id, languages):
+            if self.failures_left:
+                self.failures_left -= 1
+                raise RuntimeError("db down")
+            super().replace_group_languages(group_id, languages)
+
+    line = RecordingLineClient()
+    repo = _FlakyRepo(["ja", "en", "th"])
+    handler = _handler(repo, line)
+    text = "英語と日本語にして"
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision(), text) is True
+    _label, data, payload = next(item for item in destructive_postbacks(line) if item[2].get("action") == "ok")
+    del _label, payload
+
+    with pytest.raises(RuntimeError, match="db down"):
+        _tap(line, repo, data)
+    assert repo.languages == ["ja", "en", "th"]
+    assert repo._destructive_used is False
+
+    _tap(line, repo, data)
+    assert repo.languages == ["en", "ja"]
+    assert repo.replace_called is True
+
+
+def test_completion_translates_languages_without_fixed_copy():
+    class _Iface:
+        def __init__(self):
+            self.targets = []
+
+        def translate(self, _text, targets):
+            self.targets.append(list(targets))
+            return [models.TranslationResult(lang=code, text=f"[{code}] done") for code in targets]
+
+    line = RecordingLineClient()
+    repo = _ClearingRepo(initial=["ja", "en"])
+    handler = _handler(repo, line)
+    text = "ベトナム語とフランス語にして"
+    assert handler._handle_language_settings(_settings_event(text), _reset_decision(), text) is True
+    _label, data, _payload = next(item for item in destructive_postbacks(line) if item[2].get("action") == "ok")
+    iface = _Iface()
+    _tap(line, repo, data, interface_translation=iface)
+
+    assert repo.languages == ["vi", "fr"]
+    assert iface.targets == [["vi", "fr"]]
+    reply = line.last_text or ""
+    assert "[vi] done" in reply
+    assert "[fr] done" in reply
+    assert "have been set" not in reply

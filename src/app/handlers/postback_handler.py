@@ -18,8 +18,8 @@ from ...domain.services.language_mention import (
     menu_family,
 )
 from ...domain.services.destructive_language_confirm import (
-    apply_spec,
     cancel_text,
+    commit_confirmed_change,
     consume_confirmation,
     parse_postback,
     result_text,
@@ -102,21 +102,43 @@ class PostbackHandler:
             )
             return
         issued = str(payload.get("id") or "")
-        status = consume_confirmation(self._repo, group_id, issued)
+        if action == "cancel":
+            status = consume_confirmation(self._repo, group_id, issued)
+            if status != "applied":
+                logger.info(
+                    "Destructive language confirmation ignored",
+                    extra={"group_id": group_id, "reason": status},
+                )
+                return
+            if event.reply_token:
+                self._line.reply_text(event.reply_token, cancel_text(spec.family))
+            return
+        try:
+            status = commit_confirmed_change(self._repo, group_id, issued, spec)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Destructive language save failed; confirmation was not consumed",
+                extra={"group_id": group_id},
+            )
+            raise
         if status != "applied":
             logger.info(
                 "Destructive language confirmation ignored",
                 extra={"group_id": group_id, "reason": status},
             )
             return
-        if action == "cancel":
-            if event.reply_token:
-                self._line.reply_text(event.reply_token, cancel_text(spec.family))
-            return
-        apply_spec(self._repo, group_id, spec)
         if event.reply_token:
             url = self._language_settings_url(group_id, spec.family)
-            self._line.reply_text(event.reply_token, result_text(self._repo, group_id, spec, url=url))
+            self._line.reply_text(
+                event.reply_token,
+                result_text(
+                    self._repo,
+                    group_id,
+                    spec,
+                    url=url,
+                    translate=self._interface_translate(),
+                ),
+            )
 
     def _handle_language_confirm(self, event: models.PostbackEvent, payload: Dict) -> None:
         action = payload.get("action")
