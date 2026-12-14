@@ -26,7 +26,9 @@ from ...domain.services.destructive_language_confirm import (
     result_text,
 )
 from ...domain.services.language_settings_service import LanguageSettingsService
+from ...presentation.guidance_cards import settings_link_copy, settings_page_card
 from ...presentation.reply_formatter import strip_source_echo
+from ...presentation.rich_message import render_guidance
 from ..subscription_texts import (
     SUBS_CANCEL_ABORTED_TEXT,
     SUBS_CANCEL_DONE_TEXT,
@@ -240,12 +242,22 @@ class PostbackHandler:
             translate=self._interface_translate(),
         )
         quick_reply = language_quick_replies(family, url)
-        message = {"type": "text", "text": text[:5000], "quickReply": {"items": quick_reply}}
+        label, alt = settings_link_copy(family, self._interface_translate())
+        rendered = render_guidance(
+            settings_page_card(text, lang=family, url=url, label=label, alt_text=alt)
+        )
+        message = rendered.flex
+        if message is None:
+            message = rendered.plain_messages[0] if rendered.plain_messages else {"type": "text", "text": text[:5000]}
+        else:
+            message = dict(message)
+        if quick_reply:
+            message["quickReply"] = {"items": quick_reply}
         reply_messages = getattr(self._line, "reply_messages", None)
         if reply_messages:
             reply_messages(event.reply_token, [message])
             return
-        self._line.reply_text(event.reply_token, message["text"])
+        self._line.reply_text(event.reply_token, text)
 
     def _interface_translate(self):
         translate = getattr(self._interface_translation, "translate", None)

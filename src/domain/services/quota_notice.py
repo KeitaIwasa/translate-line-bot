@@ -180,7 +180,7 @@ def build_plan_link_message(
         text = SEE_PLANS_BUTTON_TEXT
     if len(action_label) > _LINE_BUTTON_LABEL_LIMIT:
         action_label = SEE_PLANS_LABEL
-    alt = f"{action_label}: {link}"
+    alt = action_label
     return {
         "type": "template",
         "altText": alt[:_LINE_ALT_TEXT_LIMIT],

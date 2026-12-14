@@ -257,9 +257,10 @@ def test_chat_settings_and_help_use_the_group_language():
             reply = line.last_text or ""
             assert mark in reply, (code, trigger, reply)
             assert reply.count("group-languages") == 1
+            body_calls = [targets for base, targets in interface.calls if base != "Language settings"]
             if code in {"ja", "en", "th"}:
-                assert interface.calls == [], (code, trigger)
+                assert body_calls == [], (code, trigger)
             else:
-                assert [targets for _base, targets in interface.calls] == [[code]]
+                assert body_calls == [[code]], (code, trigger)
             if code == "en":
                 assert "fr:" not in reply

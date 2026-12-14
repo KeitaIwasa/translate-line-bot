@@ -187,6 +187,7 @@ def test_plan_link_is_a_button_and_long_urls_stay_text():
     assert button["template"]["actions"][0]["uri"] == "https://short.example.com/cs"
     assert button["template"]["text"] == "Plans and prices"
     assert button["template"]["actions"][0]["label"] == "See plans"
+    assert "http" not in button["altText"]
 
     too_long = build_plan_link_message(
         "https://short.example.com/cs",

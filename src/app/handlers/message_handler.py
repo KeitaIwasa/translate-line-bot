@@ -47,14 +47,17 @@ from ...presentation.free_limit_notice import (
     static_notice_headline,
 )
 from ...presentation.guidance_cards import (
+    attach_settings_button,
     catalog_card,
     howto_card,
     language_reset_card,
     settings_help_card,
+    settings_link_copy,
+    settings_page_card,
     unknown_command_card,
 )
 from ...presentation.list_layout import normalize_inline_lists
-from ...presentation.rich_message import RichButton, flex_action_count, flex_body_text, render_guidance
+from ...presentation.rich_message import RichButton, flex_action_count, flex_body_text, render_guidance, split_urls
 from ...presentation.reply_formatter import (
     MAX_REPLY_LENGTH,
     _wrap_bidi_isolate,
@@ -717,6 +720,13 @@ class MessageHandler:
         if not event.reply_token:
             return False
         if quick_replies:
+            owned = {button.uri for button in guidance.buttons if button.uri}
+            if owned:
+                quick_replies = [
+                    item
+                    for item in quick_replies
+                    if ((item.get("action") or {}).get("uri") or "") not in owned
+                ]
             guidance = replace(
                 guidance,
                 quick_replies=guidance.quick_replies + _rich_quick_replies(quick_replies),
@@ -830,9 +840,10 @@ class MessageHandler:
         text = event.text or ""
         family = self._reply_family_for(event.group_id, text)
         if text and is_nonlinguistic(text):
-            self._reply_text(
+            self._reply_settings_page(
                 event,
                 self._with_settings_link(event.group_id, unrecognized_prompt(family), family),
+                family,
             )
             return True
         parsed = read_mention(text)
@@ -1031,7 +1042,13 @@ class MessageHandler:
                         command_trace=command_trace,
                     )
                 ack = f"{ack}\n{notice}"
-            self._reply_text(event, ack, command_trace=command_trace)
+            self._reply_settings_page(
+                event,
+                ack,
+                family,
+                instruction_lang=instruction_lang,
+                command_trace=command_trace,
+            )
             delivery.commit()
         return True
 
@@ -1064,13 +1081,21 @@ class MessageHandler:
             self._reply_with_language_menu(event, text, family, command_trace=command_trace)
             return
         if update.page_error in {"too_many", "select"}:
-            self._reply_text(
+            self._reply_settings_page(
                 event,
                 self._with_settings_link(event.group_id, text, family),
+                family,
+                instruction_lang=instruction_lang,
                 command_trace=command_trace,
             )
             return
-        self._reply_text(event, text, command_trace=command_trace)
+        self._reply_settings_page(
+            event,
+            text,
+            family,
+            instruction_lang=instruction_lang,
+            command_trace=command_trace,
+        )
 
     def _write_language_update(self, group_id: str, update: LanguageUpdate) -> None:
         """決定の write だけを実行する。未知の write は置換にしない。"""
@@ -1130,7 +1155,7 @@ class MessageHandler:
         notice = unsupported_prompt(unsupported, family)
         if notice:
             ack = f"{ack}\n{notice}"
-        self._reply_text(event, ack)
+        self._reply_settings_page(event, ack, family, instruction_lang=family)
 
     def _reply_need_both(
         self,
@@ -1159,11 +1184,13 @@ class MessageHandler:
         *,
         command_trace: _CommandTrace | None = None,
     ) -> None:
-        self._reply_text(
+        self._reply_settings_page(
             event,
             self._with_settings_link(event.group_id, text, family),
+            family,
+            instruction_lang=family,
             command_trace=command_trace,
-            quick_reply=self._language_quick_replies(event.group_id, family),
+            quick_replies=self._language_quick_replies(event.group_id, family),
         )
 
     def _language_quick_replies(self, group_id: str, family: str) -> list:
@@ -1592,9 +1619,16 @@ class MessageHandler:
                     for name in ("ja", "zh", "ko", "th")
                 },
             )
+            page_url = self._language_settings_url(event.group_id, button_family)
+            label, alt = settings_link_copy(instruction_lang or button_family, self._group_copy_translate())
             self._reply_guidance(
                 event,
-                settings_help_card(text, lang=button_family),
+                attach_settings_button(
+                    settings_help_card(text, lang=button_family),
+                    url=page_url,
+                    label=label,
+                    alt_text=alt,
+                ),
                 command_trace=command_trace,
                 quick_replies=self._language_quick_replies(event.group_id, button_family),
             )
@@ -1609,9 +1643,16 @@ class MessageHandler:
                     for name in ("ja", "zh", "ko", "th")
                 },
             )
+            page_url = self._language_settings_url(event.group_id, button_family)
+            label, alt = settings_link_copy(instruction_lang or button_family, self._group_copy_translate())
             self._reply_guidance(
                 event,
-                howto_card(text, lang=button_family),
+                attach_settings_button(
+                    howto_card(text, lang=button_family),
+                    url=page_url,
+                    label=label,
+                    alt_text=alt,
+                ),
                 command_trace=command_trace,
                 quick_replies=self._language_quick_replies(event.group_id, button_family),
             )
@@ -1724,13 +1765,15 @@ class MessageHandler:
         if needs_catalog_fallback(parsed) and not self._current_language_pairs(event.group_id):
             if self._propose_language_enrollment(event, text):
                 return True
-            self._reply_text(
+            self._reply_settings_page(
                 event,
                 self._with_settings_link(
                     event.group_id,
                     enrollment_prompt(family, self._bot_mention_name),
                     family,
                 ),
+                family,
+                instruction_lang=decision.instruction_language,
                 command_trace=command_trace,
             )
             return True
@@ -1926,9 +1969,11 @@ class MessageHandler:
             instruction_lang=instruction_lang,
             command_trace=command_trace,
         )
-        self._reply_text(
+        self._reply_settings_page(
             event,
             self._with_settings_link(event.group_id, body, family),
+            family,
+            instruction_lang=instruction_lang,
             command_trace=command_trace,
         )
         return True
@@ -1948,6 +1993,32 @@ class MessageHandler:
         if not line:
             return text
         return f"{text}\n\n{line}"
+
+    def _reply_settings_page(
+        self,
+        event: models.MessageEvent,
+        text: str,
+        family: str,
+        *,
+        instruction_lang: str = "",
+        command_trace: _CommandTrace | None = None,
+        quick_replies: Sequence[dict] | None = None,
+    ) -> bool:
+        """説明文は Flex の本文、設定ページの URL はボタン。URL が無ければ平文。"""
+
+        body, found = split_urls(text or "")
+        url = next((item for item in found if "group-languages" in item), "")
+        if not url and found:
+            url = found[0]
+        if not url:
+            return self._reply_text(event, text, command_trace=command_trace, quick_reply=quick_replies)
+        label, alt = settings_link_copy(instruction_lang or family, self._group_copy_translate())
+        return self._reply_guidance(
+            event,
+            settings_page_card(body or text, lang=instruction_lang or family, url=url, label=label, alt_text=alt),
+            command_trace=command_trace,
+            quick_replies=quick_replies,
+        )
 
     def _copy_for_group_languages(
         self,
@@ -2040,11 +2111,14 @@ class MessageHandler:
                 command_trace=command_trace,
             )
         if len([code for code, _name in records if code]) < 2:
-            message = self._with_settings_link(
-                event.group_id,
-                message,
+            self._reply_settings_page(
+                event,
+                self._with_settings_link(event.group_id, message, family_for(instruction_lang)),
                 family_for(instruction_lang),
+                instruction_lang=instruction_lang,
+                command_trace=command_trace,
             )
+            return True
         self._reply_text(event, message, command_trace=command_trace)
         return True
 

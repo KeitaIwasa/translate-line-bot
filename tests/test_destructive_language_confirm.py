@@ -343,7 +343,7 @@ def test_over_limit_reselection_is_translated():
 
 
 def test_add_only_still_saves_without_confirmation():
-    repo, reply = _apply("タイ語を追加して", initial=("ja", "en"))
+    repo, reply, _line = _apply("タイ語を追加して", initial=("ja", "en"))
     assert repo.languages == ["ja", "en", "th"]
     assert "確定" not in reply
     assert "Confirm" not in reply
