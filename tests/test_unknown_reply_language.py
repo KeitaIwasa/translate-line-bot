@@ -19,6 +19,7 @@ class _Line:
         self.last_text = text
 
     def reply_messages(self, _token, messages):
+        self.last_messages = messages
         self.last_text = visible_reply_text(messages)
 
 
@@ -338,6 +339,9 @@ def test_spanish_and_persian_reset_requests_clear_languages():
         handler._command_router = _ResetRouter("reset_all", explicit_reset=True)
 
         handler._handle_command(_event(f"@bot {text}"), text)
+        from tests.destructive_confirm_support import accept_destructive
+
+        accept_destructive(handler._line, repo, group_id="G")
 
         assert repo.reset_called is True, text
         assert False in repo.enabled
@@ -364,6 +368,9 @@ def test_explicit_reset_request_still_clears_languages():
     text = "言語設定をリセットして"
 
     handler._handle_command(_event(f"@bot {text}"), text)
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(handler._line, repo, group_id="G")
 
     assert repo.reset_called is True
     assert False in repo.enabled

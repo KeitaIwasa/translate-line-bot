@@ -320,6 +320,9 @@ def test_mixed_emoji_and_languages_still_parse():
     handler = _handler(repo, _Router(_reset_decision()))
 
     handler._handle_command(_event("😀 日本語とEnglish"), "😀 日本語とEnglish")
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(handler._line, repo, group_id="G")
 
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en"]
@@ -385,6 +388,9 @@ def test_delete_all_languages_resets_instead_of_showing_the_picker():
     text = "すべての言語を削除"
 
     handler._handle_language_settings(_event(text), decision, text)
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(handler._line, repo, group_id="G")
 
     assert repo.reset_called is True
     assert repo.languages == []

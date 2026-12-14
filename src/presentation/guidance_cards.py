@@ -330,6 +330,31 @@ def unknown_command_card(text: str, *, lang: str, bot_name: str) -> GuidanceMess
     )
 
 
+def destructive_confirm_card(  # pylint: disable=too-many-arguments
+
+    body: str,
+    *,
+    title: str,
+    confirm_label: str,
+    cancel_label: str,
+    confirm_data: str,
+    cancel_data: str,
+) -> GuidanceMessage:
+    """破壊的な言語変更の確認。確定とキャンセルは postback。"""
+
+    text = (body or "").strip()
+    return GuidanceMessage(
+        title=(title or "").strip(),
+        body=text,
+        alt_text=text or title,
+        plain_text=text,
+        buttons=(
+            RichButton(label=confirm_label, data=confirm_data, style="primary"),
+            RichButton(label=cancel_label, data=cancel_data, style="secondary"),
+        ),
+    )
+
+
 def language_reset_card(text: str, *, lang: str) -> GuidanceMessage:
     """言語設定を消したあとの再設定案内。URL はボタンへ移す。"""
 

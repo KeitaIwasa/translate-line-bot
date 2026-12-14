@@ -56,12 +56,16 @@ def _reset_decision(lang="ja"):
     )
 
 
-def _apply(text, *, initial=("ja", "en"), lang="ja"):
+def _apply(text, *, initial=("ja", "en"), lang="ja", confirm=False):
     line = RecordingLineClient()
     repo = _ClearingRepo(initial=list(initial))
     handler = _handler(repo, line)
     handled = handler._handle_language_settings(_settings_event(text), _reset_decision(lang), text)
     assert handled is True
+    if confirm:
+        from tests.destructive_confirm_support import accept_destructive
+
+        accept_destructive(line, repo, group_id="G")
     return repo, line.last_text or ""
 
 
@@ -106,7 +110,7 @@ def test_pasted_japanese_guidance_replaces_with_the_later_languages():
     assert command.mode == "replace"
     assert [code for code, _name in command.languages] == ["ja", "my", "vi"]
 
-    repo, reply = _apply(_PASTED_JA)
+    repo, reply = _apply(_PASTED_JA, confirm=True)
     assert repo.reset_called is False
     assert repo.languages == ["ja", "my", "vi"]
     assert repo.translation_enabled is True
@@ -157,11 +161,14 @@ def test_numbered_list_without_a_bot_mention_replaces_languages():
 
 def test_plain_reset_and_english_reset_still_clear_languages():
     for text, lang in (("リセット", "ja"), ("reset", "en"), ("全部の言語を削除", "ja")):
-        repo, reply = _apply(text, lang=lang)
+        repo, reply = _apply(text, lang=lang, confirm=True)
         assert repo.reset_called is True, text
         assert repo.languages == [], text
         assert repo.translation_enabled is False, text
-        assert "have been reset" in reply.lower()
+        if lang == "en":
+            assert "have been reset" in reply.lower(), text
+        else:
+            assert "リセットしたよ" in reply, text
 
 
 def test_reset_word_inside_a_long_sentence_does_not_change_settings():
@@ -191,7 +198,7 @@ def test_unsupported_languages_in_the_second_step_do_not_clear_settings():
 
 def test_mixed_language_steps_keep_the_final_set():
     text = "1. reset\n2. 日本語と English\n3. 태국어 추가해 줘"
-    repo, _reply = _apply(text, initial=("ko", "vi"), lang="en")
+    repo, _reply = _apply(text, initial=("ko", "vi"), lang="en", confirm=True)
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en", "th"]
     assert repo.translation_enabled is True
@@ -199,7 +206,7 @@ def test_mixed_language_steps_keep_the_final_set():
 
 def test_line_separated_add_and_remove_do_not_reset():
     text = "タイ語を追加して\n韓国語を外して"
-    repo, _reply = _apply(text, initial=("ja", "en", "ko"))
+    repo, _reply = _apply(text, initial=("ja", "en", "ko"), confirm=True)
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en", "th"]
     assert repo.translation_enabled is True
@@ -229,7 +236,7 @@ def test_very_long_pasted_text_does_not_change_settings():
 
 
 def test_one_line_language_commands_still_update_without_a_reset():
-    repo, _reply = _apply("英語と日本語にして", initial=("th", "ko"))
+    repo, _reply = _apply("英語と日本語にして", initial=("th", "ko"), confirm=True)
     assert repo.reset_called is False
     assert repo.languages == ["en", "ja"]
     assert repo.translation_enabled is True
@@ -238,7 +245,7 @@ def test_one_line_language_commands_still_update_without_a_reset():
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en", "th"]
 
-    repo, _reply = _apply("韓国語を外して", initial=("ja", "en", "ko"))
+    repo, _reply = _apply("韓国語を外して", initial=("ja", "en", "ko"), confirm=True)
     assert repo.reset_called is False
     assert repo.languages == ["ja", "en"]
     assert repo.translation_enabled is True

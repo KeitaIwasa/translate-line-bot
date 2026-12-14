@@ -74,6 +74,17 @@ from ...domain.services.subscription_service import SubscriptionService
 from ...domain.services.quota_service import QuotaService
 from ...domain.services.translation_flow_service import TranslationFlowService
 from ...domain.services.compound_language_command import read_compound_command
+from ...domain.services.destructive_language_confirm import (
+    CONFIRM_TTL_SECONDS,
+    build_postback,
+    confirmation_card,
+    confirmation_family,
+    consume_confirmation,
+    current_unix_time,
+    is_destructive_language_update,
+    issue_confirmation_id,
+    spec_from_update,
+)
 from ...domain.services.explicit_language_reset import allows_language_reset, is_explicit_language_reset
 from ...domain.services.language_mention import (
     MentionRead,
@@ -894,6 +905,8 @@ class MessageHandler:
             family,
             parsed.unsupported,
             source="enroll",
+            command_text=text,
+            limit=limit,
         )
 
     def _current_language_pairs(self, group_id: str) -> List[Tuple[str, str]]:
@@ -909,9 +922,21 @@ class MessageHandler:
         source: str,
         instruction_lang: str = "",
         command_trace: _CommandTrace | None = None,
+        command_text: str = "",
+        limit: int | None = None,
     ) -> bool:
         """決定どおりに返す。未知の action は保存せず失敗させる。"""
 
+        # 初期登録の直接保存は従来どおり。今の言語を消す操作だけ確認を挟む
+        if source != "enroll" and is_destructive_language_update(update):
+            confirm_family = confirmation_family(command_text, instruction_lang or family)
+            return self._ask_destructive_confirmation(
+                event,
+                update,
+                confirm_family,
+                command_trace=command_trace,
+                limit=limit,
+            )
         if update.action == "reset":
             self._repo.reset_group_language_settings(event.group_id)
             # 上限停止と課金停止の理由は消さない。手動停止のときだけ理由を空にする。
@@ -1671,6 +1696,8 @@ class MessageHandler:
                 source="settings",
                 instruction_lang=decision.instruction_language,
                 command_trace=command_trace,
+                command_text=text,
+                limit=limit,
             )
         parsed = read_mention(text)
         # 未設定のカタログ外は、ここでも一部保存せず propose へ戻す
@@ -1705,6 +1732,8 @@ class MessageHandler:
                 source="settings",
                 instruction_lang=decision.instruction_language,
                 command_trace=command_trace,
+                command_text=text,
+                limit=limit,
             )
         update = self._language_update_from_decision(event, decision, text, family, limit)
         if update is None:
@@ -1723,7 +1752,38 @@ class MessageHandler:
             source="settings",
             instruction_lang=decision.instruction_language,
             command_trace=command_trace,
+            command_text=text,
+            limit=limit,
         )
+
+    def _ask_destructive_confirmation(
+        self,
+        event: models.MessageEvent,
+        update: LanguageUpdate,
+        family: str,
+        *,
+        command_trace: _CommandTrace | None,
+        limit: int | None = None,
+    ) -> bool:
+        """保存せず、確定とキャンセルの Flex を返す。ボタンが作れなければ何も変えない。"""
+
+        spec = spec_from_update(update, family=family, limit=limit)
+        group_id = event.group_id or ""
+        if spec is None or not group_id or not event.reply_token:
+            return self._reply_unchanged_language_prompt(event, family, (), command_trace=command_trace)
+        issued = issue_confirmation_id(self._repo, group_id)
+        exp = current_unix_time() + CONFIRM_TTL_SECONDS
+        confirm_data = build_postback(spec, group_id=group_id, issued_id=issued, action="ok", exp=exp)
+        cancel_data = build_postback(spec, group_id=group_id, issued_id=issued, action="cancel", exp=exp)
+        if not confirm_data or not cancel_data:
+            consume_confirmation(self._repo, group_id, issued)
+            return self._reply_unchanged_language_prompt(event, family, (), command_trace=command_trace)
+        self._reply_guidance(
+            event,
+            confirmation_card(update, family=family, confirm_data=confirm_data, cancel_data=cancel_data),
+            command_trace=command_trace,
+        )
+        return True
 
     def _language_update_from_decision(
         self,

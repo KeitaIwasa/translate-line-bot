@@ -17,6 +17,13 @@ from ...domain.services.language_mention import (
     language_quick_replies,
     menu_family,
 )
+from ...domain.services.destructive_language_confirm import (
+    apply_spec,
+    cancel_text,
+    consume_confirmation,
+    parse_postback,
+    result_text,
+)
 from ...domain.services.language_settings_service import LanguageSettingsService
 from ...presentation.reply_formatter import strip_source_echo
 from ..subscription_texts import (
@@ -70,6 +77,9 @@ class PostbackHandler:
             return
 
         kind = payload.get("kind")
+        if kind == "language_destructive":
+            self._handle_destructive_language(event, payload)
+            return
         if kind == "language_confirm":
             self._handle_language_confirm(event, payload)
             return
@@ -79,6 +89,34 @@ class PostbackHandler:
             return
 
         logger.debug("Unhandled postback kind", extra={"kind": kind})
+
+    def _handle_destructive_language(self, event: models.PostbackEvent, payload: Dict) -> None:
+        """確定のときだけ言語を変える。期限切れ・再タップ・別グループは無視する。"""
+
+        group_id = event.group_id or ""
+        action, spec = parse_postback(payload, group_id=group_id)
+        if action not in {"ok", "cancel"} or spec is None:
+            logger.info(
+                "Destructive language confirmation ignored",
+                extra={"group_id": group_id, "reason": action},
+            )
+            return
+        issued = str(payload.get("id") or "")
+        status = consume_confirmation(self._repo, group_id, issued)
+        if status != "applied":
+            logger.info(
+                "Destructive language confirmation ignored",
+                extra={"group_id": group_id, "reason": status},
+            )
+            return
+        if action == "cancel":
+            if event.reply_token:
+                self._line.reply_text(event.reply_token, cancel_text(spec.family))
+            return
+        apply_spec(self._repo, group_id, spec)
+        if event.reply_token:
+            url = self._language_settings_url(group_id, spec.family)
+            self._line.reply_text(event.reply_token, result_text(self._repo, group_id, spec, url=url))
 
     def _handle_language_confirm(self, event: models.PostbackEvent, payload: Dict) -> None:
         action = payload.get("action")

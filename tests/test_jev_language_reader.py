@@ -454,6 +454,7 @@ class _Line:
     def reply_messages(self, _token, messages):
         from src.presentation.rich_message import visible_reply_text
 
+        self.last_messages = messages
         self.last_text = visible_reply_text(messages)
 
 
@@ -562,6 +563,10 @@ def test_jev_path_resets_only_when_explicit_reset_clears_the_threshold():
         )
 
         handler._handle_command(event, text)
+        if should_reset:
+            from tests.destructive_confirm_support import accept_destructive
+
+            accept_destructive(_line, repo, group_id="G")
 
         assert repo.reset_called is should_reset, text
         assert gemini._session.calls == [], text

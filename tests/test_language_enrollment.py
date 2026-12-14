@@ -716,6 +716,9 @@ def test_reset_all_with_several_languages_sets_exactly_that_list():
     )
 
     assert handler._handle_language_settings(_settings_event("@bot 英語と日本語だけにして"), decision, "英語と日本語だけにして") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == ["en", "ja"]
     assert repo.translation_enabled is True
     reply = line.last_text or ""
@@ -763,9 +766,12 @@ def test_plain_reset_all_still_clears_languages_and_stops_translation():
     )
 
     assert handler._handle_language_settings(_settings_event("@bot 言語設定をリセットして"), decision, "言語設定をリセットして") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == []
     assert repo.translation_enabled is False
-    assert "have been reset" in (line.last_text or "")
+    assert "リセットしたよ" in (line.last_text or "")
 
 
 def test_language_settings_static_ack_is_not_translated_again():

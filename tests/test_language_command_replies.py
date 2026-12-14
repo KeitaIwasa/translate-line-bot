@@ -44,6 +44,9 @@ def test_replace_in_chat_uses_roles_and_does_not_invert():
     handler = _handler(repo, line)
 
     assert handler._handle_command(_event("英語を中国語に変えて"), "英語を中国語に変えて") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == ["ja", "zh"]
     assert line.last_text
 
