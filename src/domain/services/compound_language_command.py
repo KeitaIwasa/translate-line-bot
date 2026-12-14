@@ -89,6 +89,44 @@ _LINE_PREFIX = re.compile(
     r"^(?:[-*•・]\s*)?(?:step\s*)?(?:\d{1,2}[\.\)）、:]\s*)",
     re.IGNORECASE,
 )
+# 手順1行の中の役割。置換になるのは、役割が置換だけ、または役割が無い列挙のときだけ
+_ROLE_PATTERNS = (
+    (
+        "swap",
+        re.compile(
+            r"置き換え|入れ替え|変更し|変えて|かえて|换成|換成|改成|替换成|替換成|"
+            r"바꿔|바꾸|변경|교체|대체|\breplace\b|\bchange\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "remove",
+        re.compile(
+            r"削除|外して|消して|抜いて|去掉|移除|删除|刪除|"
+            r"\b(?:remove|delete)\b|빼|삭제|제거|เอา.+?ออก",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "add",
+        re.compile(
+            r"追加|加えて|足して|添加|加上|增加|\badd\b|추가|เพิ่ม",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "set",
+        re.compile(
+            r"にして|のみ|\bonly\b|设为|設為|设置为|設置為",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_CLAUSE_EDGE = re.compile(
+    r"^(?:そして|然后|然後|그리고|แล้ว|and|then|、|,|\s)+|"
+    r"(?:そして|然后|然後|그리고|แล้ว|and|then|、|,|\s)+$",
+    re.IGNORECASE,
+)
 _LATIN_NAME = re.compile(r"[A-Za-z][A-Za-z'\-]{2,}")
 _NAME_NOISE = frozenset(
     {
@@ -149,7 +187,9 @@ def read_compound_command(text: str) -> CompoundCommand | None:
     raw = unicodedata.normalize("NFKC", (text or "").strip())
     if not raw or not _looks_compound(raw):
         return None
-    steps = [_classify(_clean_line(line)) for line in _split_steps(raw)]
+    steps: list[_Step] = []
+    for line in _split_steps(raw):
+        steps.extend(_classify(_clean_line(line)))
     commands = [step for step in steps if step.kind not in {"noise"}]
     if any(step.kind == "unsafe" for step in commands):
         return CompoundCommand(action="ask", unsupported=_unsupported_of(commands))
@@ -172,9 +212,10 @@ def _looks_compound(text: str) -> bool:
     if _PREAMBLE.search(text) and len(lines) >= 2:
         return True
     command_lines = 0
+    command_kinds = {"reset", "set", "add", "remove", "unsupported", "swap", "unsafe"}
     for line in lines:
-        kind = _classify(_clean_line(line)).kind
-        if kind in {"reset", "set", "add", "remove", "unsupported", "swap", "unsafe"}:
+        kinds = {step.kind for step in _classify(_clean_line(line))}
+        if kinds & command_kinds:
             command_lines += 1
     return command_lines >= 2
 
@@ -207,25 +248,35 @@ def _clean_line(line: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip(" \t\"'「」『』")
 
 
-def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements,too-many-branches
+def _classify(line: str) -> list[_Step]:  # pylint: disable=too-many-return-statements,too-many-branches
     if not line:
-        return _Step("noise")
+        return [_Step("noise")]
     if _is_preamble(line) and not _languages_in(line):
-        return _Step("noise", text=line)
+        return [_Step("noise", text=line)]
     if message_is_only_reset(line) or _STEP_RESET.match(_squeeze_step(line)):
-        return _Step("reset", text=line)
+        return [_Step("reset", text=line)]
+    # 追加と削除のように役割が混ざる行は、全体の置換にしない
+    roles = _role_spans(line)
+    role_kinds = {role for _start, _end, role in roles}
+    if len(role_kinds) >= 2:
+        return _decompose(line, roles)
+    if len(roles) == 1 and _languages_on_both_sides(line, roles):
+        # 動詞の前後に言語がある。どちらに掛かるか分からないので置換にしない
+        return [_Step("unsafe", text=line)]
     parsed = _read_languages(line)
     if parsed.kind == "swap_unclear":
-        return _Step("unsafe", text=line)
+        return [_Step("unsafe", text=line)]
     if parsed.kind == "languages" and parsed.mode == "swap" and parsed.swap_from and parsed.swap_to:
-        return _Step(
-            "swap",
-            languages=parsed.languages,
-            unsupported=parsed.unsupported,
-            text=line,
-            swap_from=parsed.swap_from,
-            swap_to=parsed.swap_to,
-        )
+        return [
+            _Step(
+                "swap",
+                languages=parsed.languages,
+                unsupported=parsed.unsupported,
+                text=line,
+                swap_from=parsed.swap_from,
+                swap_to=parsed.swap_to,
+            )
+        ]
     if parsed.kind == "languages" and parsed.languages:
         reset_word = is_explicit_language_reset(line)
         removing = _REMOVE_STEP.search(line) and not _ADD_STEP.search(line) and not reset_word
@@ -234,19 +285,149 @@ def _classify(line: str) -> _Step:  # pylint: disable=too-many-return-statements
             kind = "remove"
         elif adding:
             kind = "add"
+        elif roles and roles[0][2] == "swap":
+            # 入れ替えの動詞があるのに向きが取れない。列挙としての置換にはしない
+            kind = "unsafe"
         else:
+            # 役割が無いか、置換の動詞だけ。このときだけ全体の置換
             kind = "set"
-        return _Step(kind, languages=parsed.languages, unsupported=parsed.unsupported, text=line)
+        return [_Step(kind, languages=parsed.languages, unsupported=parsed.unsupported, text=line)]
     if parsed.kind == "unsupported" and parsed.unsupported:
-        return _Step("unsupported", unsupported=parsed.unsupported, text=line)
+        return [_Step("unsupported", unsupported=parsed.unsupported, text=line)]
     names = _latin_names(line)
     if names:
-        return _Step("unsupported", unsupported=names, text=line)
+        return [_Step("unsupported", unsupported=names, text=line)]
     if parsed.kind in {"settings_help", "howto", "catalog", "translate_all"}:
-        return _Step("noise", text=line)
+        return [_Step("noise", text=line)]
     if _is_preamble(line):
-        return _Step("noise", text=line)
-    return _Step("opaque", text=line)
+        return [_Step("noise", text=line)]
+    if roles:
+        return [_Step("unsafe", text=line)]
+    return [_Step("opaque", text=line)]
+
+
+def _role_spans(line: str) -> list[tuple[int, int, str]]:
+    """重ならない役割動詞。同じ位置は長い一致を残す。"""
+
+    hits: list[tuple[int, int, str, int]] = []
+    for role, pattern in _ROLE_PATTERNS:
+        for match in pattern.finditer(line):
+            hits.append((match.start(), match.end(), role, match.end() - match.start()))
+    hits.sort(key=lambda item: (item[0], -item[3]))
+    kept: list[tuple[int, int, str]] = []
+    cursor = 0
+    for start, end, role, _length in hits:
+        if start < cursor:
+            continue
+        kept.append((start, end, role))
+        cursor = end
+    return kept
+
+
+def _decompose(line: str, roles: list[tuple[int, int, str]]) -> list[_Step]:
+    """1行を役割ごとの節に分ける。節が言語に結び付かないときは聞き返す。"""
+
+    direction = _head_direction(line, roles)
+    clauses = _clauses(line, roles, direction) if direction else None
+    if not clauses:
+        return [_Step("unsafe", text=line)]
+    steps: list[_Step] = []
+    for role, fragment in clauses:
+        step = _step_from_clause(role, fragment)
+        if step is None:
+            return [_Step("unsafe", text=line)]
+        steps.append(step)
+    return steps or [_Step("unsafe", text=line)]
+
+
+def _gaps(line: str, roles: list[tuple[int, int, str]]) -> list[str]:
+    gaps: list[str] = []
+    cursor = 0
+    for start, end, _role in roles:
+        gaps.append(line[cursor:start])
+        cursor = end
+    gaps.append(line[cursor:])
+    return gaps
+
+
+def _head_direction(line: str, roles: list[tuple[int, int, str]]) -> str:
+    """言語が動詞の前なら final、後なら initial。両側にあるときは空。"""
+
+    gaps = _gaps(line, roles)
+    leading = _has_language(gaps[0])
+    trailing = _has_language(gaps[-1])
+    if leading and trailing:
+        return ""
+    if leading:
+        return "final"
+    if trailing or any(_has_language(gap) for gap in gaps[1:-1]):
+        return "initial"
+    return ""
+
+
+def _clauses(
+    line: str,
+    roles: list[tuple[int, int, str]],
+    direction: str,
+) -> list[tuple[str, str]] | None:
+    gaps = _gaps(line, roles)
+    clauses: list[tuple[str, str]] = []
+    if direction == "final":
+        if _has_language(gaps[-1]):
+            return None
+        for index, (start, end, role) in enumerate(roles):
+            clauses.append((role, gaps[index] + line[start:end]))
+        return clauses
+    if _has_language(gaps[0]):
+        return None
+    for index, (start, end, role) in enumerate(roles):
+        clauses.append((role, line[start:end] + gaps[index + 1]))
+    return clauses
+
+
+def _step_from_clause(role: str, fragment: str) -> _Step | None:
+    fragment = _CLAUSE_EDGE.sub("", fragment).strip()
+    if not fragment:
+        return None
+    if role == "swap":
+        parsed = read_mention(fragment)
+        directed = parsed.kind == "languages" and parsed.mode == "swap"
+        if not directed or not parsed.swap_from or not parsed.swap_to:
+            return None
+        return _Step(
+            "swap",
+            languages=parsed.languages,
+            unsupported=parsed.unsupported,
+            text=fragment,
+            swap_from=parsed.swap_from,
+            swap_to=parsed.swap_to,
+        )
+    parsed = _languages_in_fragment(fragment)
+    if parsed is None or parsed.unsupported or role not in {"add", "remove", "set"}:
+        return None
+    return _Step(role, languages=parsed.languages, text=fragment)
+
+
+def _languages_in_fragment(fragment: str):
+    parsed = read_mention(fragment)
+    if parsed.kind == "languages" and parsed.languages and not parsed.unsupported:
+        return parsed
+    loosened = fragment
+    for token in _GLUE:
+        loosened = loosened.replace(token, " ")
+    parsed = read_mention(loosened)
+    if parsed.kind == "languages" and parsed.languages and not parsed.unsupported:
+        return parsed
+    return None
+
+
+def _has_language(fragment: str) -> bool:
+    return _languages_in_fragment(fragment) is not None
+
+
+def _languages_on_both_sides(line: str, roles: list[tuple[int, int, str]]) -> bool:
+    gaps = _gaps(line, roles)
+    return _has_language(gaps[0]) and _has_language(gaps[-1])
 
 
 def _is_preamble(line: str) -> bool:

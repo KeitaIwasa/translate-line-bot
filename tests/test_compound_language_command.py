@@ -293,6 +293,61 @@ def test_unclear_swap_in_steps_does_not_change_settings():
     assert repo.replace_called is False
 
 
+def test_add_and_remove_in_one_step_do_not_replace_the_group():
+    text = "1. タイ語を外して韓国語を追加して\n2. フランス語を追加して"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "apply"
+    assert command.mode == "add_remove"
+    assert [code for code, _name in command.languages] == ["ko", "fr"]
+    assert command.remove == ("th",)
+
+    repo, _reply = _apply(text, initial=("ja", "en", "th"), confirm=True)
+    assert repo.languages == ["ja", "en", "ko", "fr"]
+
+
+def test_unmentioned_language_is_kept_unless_a_step_replaces():
+    """手順に出てこない言語は、明示のリセットか置換が無い限り残る。"""
+
+    sentinel = "vi"
+    initial = ("ja", "en", "th", "ko", sentinel)
+    patches = (
+        "1. タイ語を外して韓国語を追加して\n2. フランス語を追加して",
+        "1. 韓国語を追加してタイ語を外して\n2. フランス語を追加して",
+        "1. Add Thai and remove Korean\n2. Add French",
+        "1. 韓国語をタイ語に変えて\n2. フランス語を追加して",
+        "1. change Korean to Thai and add English\n2. Add French",
+        "1. 去掉泰语\n2. 添加韩语",
+        "タイ語を追加して\n韓国語を外して",
+    )
+    for text in patches:
+        repo, _reply = _apply(text, initial=initial, confirm=True)
+        assert sentinel in repo.languages, text
+        assert "ja" in repo.languages, text
+
+    replacements = (
+        "1. リセット\n2. 英語と日本語にして",
+        "1. 英語と日本語にして\n2. フランス語を追加して",
+        "1. French only\n2. Add Thai",
+    )
+    for text in replacements:
+        command = read_compound_command(text)
+        assert command is not None
+        assert command.mode == "replace", text
+        repo, _reply = _apply(text, initial=initial, confirm=True)
+        assert sentinel not in repo.languages, text
+
+
+def test_a_step_with_a_stray_language_does_not_change_settings():
+    text = "1. タイ語を外して韓国語\n2. フランス語を追加して"
+    command = read_compound_command(text)
+    assert command is not None
+    assert command.action == "ask"
+    repo, _reply = _apply(text, initial=("ja", "en", "th"))
+    assert repo.languages == ["ja", "en", "th"]
+    assert repo.replace_called is False
+
+
 def test_a_later_set_replaces_earlier_languages():
     text = "1. reset\n2. English and Japanese\n3. French only"
     command = read_compound_command(text)
