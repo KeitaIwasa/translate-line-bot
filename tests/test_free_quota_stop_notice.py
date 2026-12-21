@@ -382,7 +382,10 @@ def test_flex_failure_falls_back_to_text_without_releasing_claim():
     assert line.batches[0][0]["type"] == "text"
     assert "This month's 50 free messages are used up." in line.batches[0][0]["text"]
     assert "Free quota" not in line.batches[0][0]["text"]
-    assert line.batches[0][1]["text"] == f"{PLAN_URL}&group=group"
+    button = line.batches[0][1]
+    assert button["type"] == "template"
+    assert button["template"]["actions"][0]["uri"] == f"{PLAN_URL}&group=group"
+    assert "http" not in line.batches[0][0]["text"]
 
 
 def test_failed_notice_release_is_retried_on_next_blocked_message():

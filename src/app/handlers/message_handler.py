@@ -47,14 +47,17 @@ from ...presentation.free_limit_notice import (
     static_notice_headline,
 )
 from ...presentation.guidance_cards import (
+    attach_settings_button,
     catalog_card,
     howto_card,
     language_reset_card,
     settings_help_card,
+    settings_link_copy,
+    settings_page_card,
     unknown_command_card,
 )
 from ...presentation.list_layout import normalize_inline_lists
-from ...presentation.rich_message import RichButton, flex_action_count, flex_body_text, render_guidance
+from ...presentation.rich_message import RichButton, flex_action_count, flex_body_text, render_guidance, split_urls
 from ...presentation.reply_formatter import (
     MAX_REPLY_LENGTH,
     _wrap_bidi_isolate,
@@ -73,7 +76,21 @@ from ..subscription_templates import (
 from ...domain.services.subscription_service import SubscriptionService
 from ...domain.services.quota_service import QuotaService
 from ...domain.services.translation_flow_service import TranslationFlowService
-from ...domain.services.explicit_language_reset import allows_language_reset
+from ...domain.services.compound_language_command import read_compound_command
+from ...domain.services.destructive_language_confirm import (
+    CONFIRM_TTL_SECONDS,
+    build_postback,
+    confirmation_card,
+    confirmation_family,
+    confirmation_unavailable_text,
+    consume_confirmation,
+    current_unix_time,
+    is_destructive_language_update,
+    issue_confirmation_id,
+    localize_notice,
+    spec_from_update,
+)
+from ...domain.services.explicit_language_reset import allows_language_reset, is_explicit_language_reset
 from ...domain.services.language_mention import (
     MentionRead,
     catalog_prompt,
@@ -81,6 +98,8 @@ from ...domain.services.language_mention import (
     enrollment_prompt,
     family_for,
     group_language_copy,
+    single_language_copy,
+    speaker_ui_family,
     howto_prompt,
     is_howto_loop,
     is_nonlinguistic,
@@ -89,6 +108,7 @@ from ...domain.services.language_mention import (
     menu_family,
     need_both_languages_prompt,
     needs_catalog_fallback,
+    one_line_command_prompt,
     read_mention,
     reply_family,
     settings_help_prompt,
@@ -98,7 +118,12 @@ from ...domain.services.language_mention import (
     unsupported_prompt,
 )
 from ...domain.services.language_settings_service import LanguageSettingsService
-from ...domain.services.language_update import LanguageUpdate, decide_language_update, language_group_state
+from ...domain.services.language_update import (
+    LanguageUpdate,
+    decide_language_update,
+    language_group_state,
+    preview_compound_steps,
+)
 from ...domain.services.private_chat_support_service import PrivateChatSupportService
 from ...domain.services.plan_policy import (
     FREE_PLAN,
@@ -447,6 +472,7 @@ class MessageHandler:
             language_pref_service,
             interface_translation,
             max_group_languages,
+            bot_mention_name=self._bot_mention_name,
         )
         self._private_chat_support = private_chat_support_service
         self._executor = executor or ThreadPoolExecutor(max_workers=4)
@@ -701,6 +727,13 @@ class MessageHandler:
         if not event.reply_token:
             return False
         if quick_replies:
+            owned = {button.uri for button in guidance.buttons if button.uri}
+            if owned:
+                quick_replies = [
+                    item
+                    for item in quick_replies
+                    if ((item.get("action") or {}).get("uri") or "") not in owned
+                ]
             guidance = replace(
                 guidance,
                 quick_replies=guidance.quick_replies + _rich_quick_replies(quick_replies),
@@ -814,9 +847,10 @@ class MessageHandler:
         text = event.text or ""
         family = self._reply_family_for(event.group_id, text)
         if text and is_nonlinguistic(text):
-            self._reply_text(
+            self._reply_settings_page(
                 event,
                 self._with_settings_link(event.group_id, unrecognized_prompt(family), family),
+                family,
             )
             return True
         parsed = read_mention(text)
@@ -884,6 +918,7 @@ class MessageHandler:
             unsupported=parsed.unsupported,
             swap_from=parsed.swap_from,
             swap_to=parsed.swap_to,
+            bot_name=self._bot_mention_name,
         )
         # 削除や不明を置換として保存しない。propose へ落とすと、また言語として読まれる
         return self._dispatch_language_update(
@@ -892,6 +927,8 @@ class MessageHandler:
             family,
             parsed.unsupported,
             source="enroll",
+            command_text=text,
+            limit=limit,
         )
 
     def _current_language_pairs(self, group_id: str) -> List[Tuple[str, str]]:
@@ -907,9 +944,22 @@ class MessageHandler:
         source: str,
         instruction_lang: str = "",
         command_trace: _CommandTrace | None = None,
+        command_text: str = "",
+        limit: int | None = None,
     ) -> bool:
         """決定どおりに返す。未知の action は保存せず失敗させる。"""
 
+        # 初期登録の直接保存は従来どおり。今の言語を消す操作だけ確認を挟む
+        if source != "enroll" and is_destructive_language_update(update):
+            confirm_family = confirmation_family(command_text, instruction_lang or family)
+            return self._ask_destructive_confirmation(
+                event,
+                update,
+                confirm_family,
+                command_trace=command_trace,
+                limit=limit,
+                instruction_lang=instruction_lang,
+            )
         if update.action == "reset":
             self._repo.reset_group_language_settings(event.group_id)
             # 上限停止と課金停止の理由は消さない。手動停止のときだけ理由を空にする。
@@ -988,6 +1038,8 @@ class MessageHandler:
                     pairs,
                     url=self._language_settings_url(event.group_id, ""),
                     translate=self._group_copy_translate(),
+                    lang=instruction_lang or family,
+                    text=command_text,
                 )
             notice = unsupported_prompt(unsupported, family)
             if notice:
@@ -999,7 +1051,13 @@ class MessageHandler:
                         command_trace=command_trace,
                     )
                 ack = f"{ack}\n{notice}"
-            self._reply_text(event, ack, command_trace=command_trace)
+            self._reply_settings_page(
+                event,
+                ack,
+                family,
+                instruction_lang=instruction_lang,
+                command_trace=command_trace,
+            )
             delivery.commit()
         return True
 
@@ -1032,13 +1090,21 @@ class MessageHandler:
             self._reply_with_language_menu(event, text, family, command_trace=command_trace)
             return
         if update.page_error in {"too_many", "select"}:
-            self._reply_text(
+            self._reply_settings_page(
                 event,
                 self._with_settings_link(event.group_id, text, family),
+                family,
+                instruction_lang=instruction_lang,
                 command_trace=command_trace,
             )
             return
-        self._reply_text(event, text, command_trace=command_trace)
+        self._reply_settings_page(
+            event,
+            text,
+            family,
+            instruction_lang=instruction_lang,
+            command_trace=command_trace,
+        )
 
     def _write_language_update(self, group_id: str, update: LanguageUpdate) -> None:
         """決定の write だけを実行する。未知の write は置換にしない。"""
@@ -1094,11 +1160,16 @@ class MessageHandler:
         unsupported: Sequence[str] = (),
     ) -> None:
         url = self._language_settings_url(event.group_id, "")
-        ack = setup_confirmation(pairs, url=url, translate=self._group_copy_translate())
+        ack = setup_confirmation(
+            pairs,
+            url=url,
+            translate=self._group_copy_translate(),
+            lang=family,
+        )
         notice = unsupported_prompt(unsupported, family)
         if notice:
             ack = f"{ack}\n{notice}"
-        self._reply_text(event, ack)
+        self._reply_settings_page(event, ack, family, instruction_lang=family)
 
     def _reply_need_both(
         self,
@@ -1127,11 +1198,13 @@ class MessageHandler:
         *,
         command_trace: _CommandTrace | None = None,
     ) -> None:
-        self._reply_text(
+        self._reply_settings_page(
             event,
             self._with_settings_link(event.group_id, text, family),
+            family,
+            instruction_lang=family,
             command_trace=command_trace,
-            quick_reply=self._language_quick_replies(event.group_id, family),
+            quick_replies=self._language_quick_replies(event.group_id, family),
         )
 
     def _language_quick_replies(self, group_id: str, family: str) -> list:
@@ -1282,7 +1355,7 @@ class MessageHandler:
                     )
                 elif action == "howto":
                     message = (decision.ack_text or "").strip()
-                    howto_family = reply_family(command_text, runtime.group_languages)
+                    howto_family = speaker_ui_family(command_text, instruction_lang)
                     # 「使い方を教えてと送って」でループさせず、その場で答える
                     if not message or is_howto_loop(message):
                         message = howto_prompt(family=howto_family)
@@ -1517,7 +1590,7 @@ class MessageHandler:
     ) -> bool:
         """モデルが取りこぼす言語設定・使い方を、固定文で返す。"""
 
-        family = self._reply_family_for(event.group_id, command_text, instruction_lang)
+        family = speaker_ui_family(command_text, instruction_lang)
         limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
         if command_trace:
             command_trace.set_decision(
@@ -1541,34 +1614,63 @@ class MessageHandler:
             def labels(target: str) -> list[str]:
                 return [language_label(code, target, stored=stored) for code, stored in records]
 
-            text, button_family = self._copy_for_group_languages(
-                event.group_id,
-                family,
-                english=settings_help_prompt(labels("en"), family="en", limit=limit),
+            text = single_language_copy(
+                lang=family,
+                text=command_text,
+                english=settings_help_prompt(
+                    labels("en"),
+                    family="en",
+                    limit=limit,
+                    bot_name=self._bot_mention_name,
+                ),
                 static={
-                    name: settings_help_prompt(labels(name), family=name, limit=limit)
+                    name: settings_help_prompt(
+                        labels(name),
+                        family=name,
+                        limit=limit,
+                        bot_name=self._bot_mention_name,
+                    )
                     for name in ("ja", "zh", "ko", "th")
                 },
+                url=self._language_settings_url(event.group_id, family),
             )
+            page_url = self._language_settings_url(event.group_id, family)
+            label, alt = settings_link_copy(family, self._group_copy_translate())
             self._reply_guidance(
                 event,
-                settings_help_card(text, lang=button_family),
+                attach_settings_button(
+                    settings_help_card(text, lang=family),
+                    url=page_url,
+                    label=label,
+                    alt_text=alt,
+                ),
                 command_trace=command_trace,
-                quick_replies=self._language_quick_replies(event.group_id, button_family),
+                quick_replies=self._language_quick_replies(event.group_id, family),
             )
             return True
         if parsed.kind == "howto":
-            text, button_family = self._copy_for_group_languages(
-                event.group_id,
-                family,
-                english=howto_prompt(family="en"),
-                static={name: howto_prompt(family=name) for name in ("ja", "zh", "ko", "th")},
+            text = single_language_copy(
+                lang=family,
+                text=command_text,
+                english=howto_prompt(family="en", bot_name=self._bot_mention_name),
+                static={
+                    name: howto_prompt(family=name, bot_name=self._bot_mention_name)
+                    for name in ("ja", "zh", "ko", "th")
+                },
+                url=self._language_settings_url(event.group_id, family),
             )
+            page_url = self._language_settings_url(event.group_id, family)
+            label, alt = settings_link_copy(family, self._group_copy_translate())
             self._reply_guidance(
                 event,
-                howto_card(text, lang=button_family),
+                attach_settings_button(
+                    howto_card(text, lang=family),
+                    url=page_url,
+                    label=label,
+                    alt_text=alt,
+                ),
                 command_trace=command_trace,
-                quick_replies=self._language_quick_replies(event.group_id, button_family),
+                quick_replies=self._language_quick_replies(event.group_id, family),
             )
             return True
         if parsed.kind == "unsupported":
@@ -1635,21 +1737,80 @@ class MessageHandler:
         command_trace: _CommandTrace | None = None,
     ) -> bool:
         text = command_text or ""
-        family = self._reply_family_for(event.group_id, text, decision.instruction_language)
+        family = speaker_ui_family(text, decision.instruction_language)
+        # 絵文字だけ・数字だけでは、モデルが reset_all と返しても設定を消さない
+        if text and is_nonlinguistic(text):
+            self._reply_text(event, unrecognized_prompt(family), command_trace=command_trace)
+            return True
+        # 手順の貼り付けは、リセット語だけで全消去しない。最終の言語集合へ畳む
+        compound = read_compound_command(text, bot_name=self._bot_mention_name)
+        if compound is not None:
+            if compound.action == "ask":
+                return self._reply_unchanged_language_prompt(
+                    event,
+                    family,
+                    compound.unsupported,
+                    command_trace=command_trace,
+                    instruction_lang=decision.instruction_language,
+                )
+            limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
+            problem = preview_compound_steps(
+                compound.steps,
+                current=self._current_language_pairs(event.group_id),
+                limit=limit,
+                family=family,
+                bot_name=self._bot_mention_name,
+            )
+            if problem is not None:
+                return self._dispatch_language_update(
+                    event,
+                    problem,
+                    family,
+                    compound.unsupported,
+                    source="settings",
+                    instruction_lang=decision.instruction_language,
+                    command_trace=command_trace,
+                    command_text=text,
+                    limit=limit,
+                )
+            update = decide_language_update(
+                mode=compound.mode,
+                current=self._current_language_pairs(event.group_id),
+                requested=compound.languages,
+                remove=compound.remove,
+                limit=limit,
+                family=family,
+                kind="languages",
+                unsupported=compound.unsupported,
+                bot_name=self._bot_mention_name,
+            )
+            return self._dispatch_language_update(
+                event,
+                update,
+                family,
+                compound.unsupported,
+                source="settings",
+                instruction_lang=decision.instruction_language,
+                command_trace=command_trace,
+                command_text=text,
+                limit=limit,
+            )
         parsed = read_mention(text)
         # 未設定のカタログ外は、ここでも一部保存せず propose へ戻す
         if needs_catalog_fallback(parsed) and not self._current_language_pairs(event.group_id):
             if self._propose_language_enrollment(event, text):
                 return True
-            self._reply_text(
+            self._reply_settings_page(
                 event,
-                self._with_settings_link(event.group_id, enrollment_prompt(family), family),
+                self._with_settings_link(
+                    event.group_id,
+                    enrollment_prompt(family, self._bot_mention_name),
+                    family,
+                ),
+                family,
+                instruction_lang=decision.instruction_language,
                 command_trace=command_trace,
             )
-            return True
-        # 絵文字だけ・数字だけでは、モデルが reset_all と返しても設定を消さない
-        if text and is_nonlinguistic(text):
-            self._reply_text(event, unrecognized_prompt(family), command_trace=command_trace)
             return True
         limit = language_limit_for(self._resolve_effective_plan_for_group(event.group_id))
         # 文面から読めた操作は、モデルの operation より先に同じ決定表へ乗せる
@@ -1664,6 +1825,7 @@ class MessageHandler:
                 unsupported=parsed.unsupported,
                 swap_from=parsed.swap_from,
                 swap_to=parsed.swap_to,
+                bot_name=self._bot_mention_name,
             )
             return self._dispatch_language_update(
                 event,
@@ -1673,8 +1835,17 @@ class MessageHandler:
                 source="settings",
                 instruction_lang=decision.instruction_language,
                 command_trace=command_trace,
+                command_text=text,
+                limit=limit,
             )
-        update = self._language_update_from_decision(event, decision, text, family, limit)
+        update = self._language_update_from_decision(
+            event,
+            decision,
+            text,
+            family,
+            limit,
+            command_trace=command_trace,
+        )
         if update is None:
             logger.info("Unsupported language operation", extra={"op": decision.operation})
             return self._respond_unknown_instruction(
@@ -1691,7 +1862,65 @@ class MessageHandler:
             source="settings",
             instruction_lang=decision.instruction_language,
             command_trace=command_trace,
+            command_text=text,
+            limit=limit,
         )
+
+    def _ask_destructive_confirmation(
+        self,
+        event: models.MessageEvent,
+        update: LanguageUpdate,
+        family: str,
+        *,
+        command_trace: _CommandTrace | None,
+        limit: int | None = None,
+        instruction_lang: str = "",
+    ) -> bool:
+        """保存せず、確定とキャンセルの Flex を返す。ボタンが作れなければ何も変えない。"""
+
+        spec = spec_from_update(update, family=family, limit=limit)
+        group_id = event.group_id or ""
+        if spec is None or not group_id or not event.reply_token:
+            return self._reply_unchanged_language_prompt(
+                event,
+                family,
+                (),
+                command_trace=command_trace,
+                instruction_lang=instruction_lang,
+            )
+        issued = issue_confirmation_id(self._repo, group_id)
+        if not issued:
+            notice = localize_notice(
+                confirmation_unavailable_text(family),
+                confirmation_family("", family),
+                self._group_copy_translate(),
+            )
+            self._reply_text(event, notice, command_trace=command_trace)
+            return True
+        exp = current_unix_time() + CONFIRM_TTL_SECONDS
+        confirm_data = build_postback(spec, group_id=group_id, issued_id=issued, action="ok", exp=exp)
+        cancel_data = build_postback(spec, group_id=group_id, issued_id=issued, action="cancel", exp=exp)
+        if not confirm_data or not cancel_data:
+            consume_confirmation(self._repo, group_id, issued)
+            return self._reply_unchanged_language_prompt(
+                event,
+                family,
+                (),
+                command_trace=command_trace,
+                instruction_lang=instruction_lang,
+            )
+        self._reply_guidance(
+            event,
+            confirmation_card(
+                update,
+                family=family,
+                confirm_data=confirm_data,
+                cancel_data=cancel_data,
+                translate=self._group_copy_translate(),
+            ),
+            command_trace=command_trace,
+        )
+        return True
 
     def _language_update_from_decision(
         self,
@@ -1700,6 +1929,8 @@ class MessageHandler:
         text: str,
         family: str,
         limit: int,
+        *,
+        command_trace: _CommandTrace | None = None,
     ) -> LanguageUpdate | None:
         """モデルの operation を決定表のモードへ写す。空は全消去にしない。"""
 
@@ -1716,6 +1947,20 @@ class MessageHandler:
         if op == "reset_all" and not named:
             if allows_language_reset(explicit_reset=decision.explicit_reset, text=text):
                 return LanguageUpdate(action="reset", mode="reset", state=state, enable_translation=False)
+            # 長い文の中のリセット語では消さない。1行で送り直す案内だけ返す
+            if is_explicit_language_reset(text):
+                prompt = self._localize_fixed_reply(
+                    one_line_command_prompt(family, self._bot_mention_name),
+                    family=family,
+                    instruction_lang=decision.instruction_language,
+                    command_trace=command_trace,
+                )
+                return LanguageUpdate(
+                    action="reply",
+                    mode="unknown",
+                    state=state,
+                    reply=self._with_settings_link(event.group_id, prompt, family),
+                )
             return LanguageUpdate(action="show", mode="show", state=state)
         if op == "reset_all":
             mode, requested, remove = "replace", add_langs, ()
@@ -1735,7 +1980,38 @@ class MessageHandler:
             limit=limit,
             family=family,
             kind="languages",
+            bot_name=self._bot_mention_name,
         )
+
+    def _reply_unchanged_language_prompt(
+        self,
+        event: models.MessageEvent,
+        family: str,
+        unsupported: Sequence[str],
+        *,
+        command_trace: _CommandTrace | None,
+        instruction_lang: str = "",
+    ) -> bool:
+        """設定も翻訳のオンオフも変えず、1行コマンドと設定ページを案内する。"""
+
+        notice = unsupported_prompt(unsupported, family)
+        prompt = one_line_command_prompt(family, self._bot_mention_name)
+        body = f"{notice}\n{prompt}" if notice else prompt
+        # ja/zh/ko/th は固定文。それ以外の指示言語には、英語原文を既存の翻訳へ渡す
+        body = self._localize_fixed_reply(
+            body,
+            family=family,
+            instruction_lang=instruction_lang,
+            command_trace=command_trace,
+        )
+        self._reply_settings_page(
+            event,
+            self._with_settings_link(event.group_id, body, family),
+            family,
+            instruction_lang=instruction_lang,
+            command_trace=command_trace,
+        )
+        return True
 
     def _language_settings_url(self, group_id: str, family: str) -> str:
         builder = getattr(self._subscription_service, "create_language_settings_url", None)
@@ -1752,6 +2028,32 @@ class MessageHandler:
         if not line:
             return text
         return f"{text}\n\n{line}"
+
+    def _reply_settings_page(
+        self,
+        event: models.MessageEvent,
+        text: str,
+        family: str,
+        *,
+        instruction_lang: str = "",
+        command_trace: _CommandTrace | None = None,
+        quick_replies: Sequence[dict] | None = None,
+    ) -> bool:
+        """説明文は Flex の本文、設定ページの URL はボタン。URL が無ければ平文。"""
+
+        body, found = split_urls(text or "")
+        url = next((item for item in found if "group-languages" in item), "")
+        if not url and found:
+            url = found[0]
+        if not url:
+            return self._reply_text(event, text, command_trace=command_trace, quick_reply=quick_replies)
+        label, alt = settings_link_copy(instruction_lang or family, self._group_copy_translate())
+        return self._reply_guidance(
+            event,
+            settings_page_card(body or text, lang=instruction_lang or family, url=url, label=label, alt_text=alt),
+            command_trace=command_trace,
+            quick_replies=quick_replies,
+        )
 
     def _copy_for_group_languages(
         self,
@@ -1844,11 +2146,14 @@ class MessageHandler:
                 command_trace=command_trace,
             )
         if len([code for code, _name in records if code]) < 2:
-            message = self._with_settings_link(
-                event.group_id,
-                message,
+            self._reply_settings_page(
+                event,
+                self._with_settings_link(event.group_id, message, family_for(instruction_lang)),
                 family_for(instruction_lang),
+                instruction_lang=instruction_lang,
+                command_trace=command_trace,
             )
+            return True
         self._reply_text(event, message, command_trace=command_trace)
         return True
 
@@ -2624,14 +2929,14 @@ class MessageHandler:
 
         languages = self._notice_languages(event.group_id or "")
         reset_date = self._resolve_quota_reset_date(period_key=period_key, period_end=period_end)
-        headline, bodies, _button = self._free_limit_copy(languages, limit, reset_date)
+        headline, bodies, button = self._free_limit_copy(languages, limit, reset_date)
         lines = [headline, *bodies]
         url = self._subscription_service.create_checkout_url(event.group_id or "")
         if not url:
             lines.append("(Unable to generate purchase link at this time, please contact administrator.)")
         messages = [{"type": "text", "text": "\n\n".join(lines)[:5000]}]
         if url:
-            messages.append({"type": "text", "text": url})
+            messages.append(build_plan_link_message(url, button_text=button, label=button))
         self._reply_messages(event, messages)
 
     def _build_free_limit_flex_message(
@@ -3040,7 +3345,7 @@ class MessageHandler:
         )
         messages = [{"type": "text", "text": notice_text[:5000]}]
         if url:
-            messages.append({"type": "text", "text": url})
+            messages.append(build_plan_link_message(url))
         self._reply_messages(event, messages)
 
     def _build_multilingual_notice(

@@ -44,6 +44,9 @@ def test_replace_in_chat_uses_roles_and_does_not_invert():
     handler = _handler(repo, line)
 
     assert handler._handle_command(_event("英語を中国語に変えて"), "英語を中国語に変えて") is True
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="G")
     assert repo.languages == ["ja", "zh"]
     assert line.last_text
 
@@ -104,14 +107,14 @@ def test_settings_reply_language_follows_the_message():
     line = _Line()
     subs = _Subs()
     handler = _handler(group, line, subs)
-    # 言語が設定済みなら、引き金の「语言」ではなくグループの言語で返す
+    # グループが日英でも、引き金の「语言」の言語だけで返す
     handler._handle_command(_event("语言"), "语言")
     reply = line.last_text or ""
-    assert "今の翻訳言語" in reply
-    assert "Current translation languages" in reply
-    assert "要改的话" not in reply
-    assert subs.calls[-1][1] == "ja"
-    assert "ui=ja" in reply
+    assert "要改的话" in reply
+    assert "今の翻訳言語" not in reply
+    assert "Current translation languages" not in reply
+    assert subs.calls[-1][1] == "zh"
+    assert "ui=zh" in reply
 
 
 def test_fixed_copy_keeps_static_text_when_translation_is_wrong():

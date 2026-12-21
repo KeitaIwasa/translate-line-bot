@@ -758,6 +758,103 @@ class NeonMessageRepository(MessageRepositoryPort):
         self._invalidate_group_runtime(group_id)
         return LanguagePromptResult("applied")
 
+    def try_apply_destructive_change(
+        self,
+        group_id: str,
+        issued_at: Optional[str],
+        *,
+        op: str,
+        languages: Sequence[Tuple[str, str]] = (),
+        add: Sequence[Tuple[str, str]] = (),
+        remove: Sequence[str] = (),
+        enable: Optional[bool] = None,
+    ) -> LanguagePromptResult:
+        """確認の検証と言語保存を一つのトランザクションにする。
+
+        保存が失敗したら確認の消費も戻る。再タップと Webhook の再送が同じボタンを使える。
+        """
+
+        with self._client.connection() as conn:
+            with conn.cursor() as cur:
+                outcome = self._language_prompt_gate(cur, group_id, issued_at)
+                if outcome is not None:
+                    return outcome
+                self._write_destructive_change(
+                    cur,
+                    group_id,
+                    op=op,
+                    languages=languages,
+                    add=add,
+                    remove=remove,
+                    enable=enable,
+                )
+        self._invalidate_group_runtime(group_id)
+        return LanguagePromptResult("applied")
+
+    def _write_destructive_change(  # pylint: disable=too-many-arguments,too-many-branches
+        self,
+        cur,
+        group_id: str,
+        *,
+        op: str,
+        languages: Sequence[Tuple[str, str]],
+        add: Sequence[Tuple[str, str]],
+        remove: Sequence[str],
+        enable: Optional[bool],
+    ) -> None:
+        """呼び出し側のカーソルで言語を書き、確認を閉じる。"""
+
+        if op == "reset":
+            cur.execute("DELETE FROM group_languages WHERE group_id = %s", (group_id,))
+            cur.execute(
+                "UPDATE group_members SET last_prompted_at = NULL, last_completed_at = NULL WHERE group_id = %s",
+                (group_id,),
+            )
+            cur.execute(_TRANSLATION_ENABLED_KEEP_PAUSE_SQL, (group_id, False))
+            return
+        if op == "set":
+            normalized = self._normalize_languages(languages)
+            if len(normalized) > self._max_group_languages:
+                raise ValueError("language count exceeds the absolute cap")
+            cur.execute("DELETE FROM group_languages WHERE group_id = %s", (group_id,))
+            if normalized:
+                cur.executemany(
+                    _UPSERT_GROUP_LANGUAGE_SQL,
+                    [(group_id, code, name) for code, name in normalized],
+                )
+        elif op == "rm":
+            codes = list({(code or "").lower() for code in remove if code})
+            if codes:
+                cur.execute(
+                    "DELETE FROM group_languages WHERE group_id = %s AND lang_code = ANY(%s)",
+                    (group_id, codes),
+                )
+        elif op == "ap":
+            remove_codes = list({(code or "").lower() for code in remove if code})
+            normalized_add = self._normalize_languages(add)
+            if remove_codes:
+                cur.execute(
+                    "DELETE FROM group_languages WHERE group_id = %s AND lang_code = ANY(%s)",
+                    (group_id, remove_codes),
+                )
+            if normalized_add:
+                cur.executemany(
+                    _UPSERT_GROUP_LANGUAGE_SQL,
+                    [(group_id, code, name) for code, name in normalized_add],
+                )
+        else:
+            raise ValueError(f"unknown destructive op: {op}")
+        if enable is not None:
+            cur.execute(_TRANSLATION_ENABLED_KEEP_PAUSE_SQL, (group_id, enable))
+        cur.execute(
+            """
+            UPDATE group_members
+            SET last_completed_at = NOW()
+            WHERE group_id = %s AND user_id = %s
+            """,
+            (group_id, GROUP_LANG_MARKER),
+        )
+
     def _language_prompt_gate(self, cur, group_id: str, issued_at: Optional[str]) -> Optional[LanguagePromptResult]:
         """開いている確認だけを通す。世代が違うボタンは言語を書き換えない。"""
 

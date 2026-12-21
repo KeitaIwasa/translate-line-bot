@@ -12,13 +12,23 @@ from ...domain.services.current_languages_question import (
     current_languages_localized_text,
 )
 from ...domain.services.language_mention import (
-    group_language_copy,
+    single_language_copy,
+    speaker_ui_family,
     howto_prompt,
     language_quick_replies,
-    menu_family,
+)
+from ...domain.services.destructive_language_confirm import (
+    cancel_text,
+    commit_confirmed_change,
+    consume_confirmation,
+    localize_notice,
+    parse_postback,
+    result_text,
 )
 from ...domain.services.language_settings_service import LanguageSettingsService
+from ...presentation.guidance_cards import settings_link_copy, settings_page_card
 from ...presentation.reply_formatter import strip_source_echo
+from ...presentation.rich_message import render_guidance, split_urls
 from ..subscription_texts import (
     SUBS_CANCEL_ABORTED_TEXT,
     SUBS_CANCEL_DONE_TEXT,
@@ -43,9 +53,11 @@ class PostbackHandler:
         interface_translation: InterfaceTranslationService | None = None,
         subscription_service: SubscriptionService | None = None,
         language_settings_service: LanguageSettingsService | None = None,
+        bot_mention_name: str = "",
     ) -> None:
         self._line = line_client
         self._repo = repo
+        self._bot_mention_name = bot_mention_name
         self._max_group_languages = max_group_languages
         self._interface_translation = interface_translation
         self._subscription_service = subscription_service or SubscriptionService(repo, "", "")
@@ -54,6 +66,7 @@ class PostbackHandler:
             preference_analyzer=None,  # type: ignore[arg-type]
             interface_translation=interface_translation or InterfaceTranslationService(None),  # type: ignore[arg-type]
             max_group_languages=max_group_languages,
+            bot_mention_name=bot_mention_name,
         )
 
     def handle(self, event: models.PostbackEvent) -> None:
@@ -70,6 +83,9 @@ class PostbackHandler:
             return
 
         kind = payload.get("kind")
+        if kind == "language_destructive":
+            self._handle_destructive_language(event, payload)
+            return
         if kind == "language_confirm":
             self._handle_language_confirm(event, payload)
             return
@@ -79,6 +95,63 @@ class PostbackHandler:
             return
 
         logger.debug("Unhandled postback kind", extra={"kind": kind})
+
+    def _handle_destructive_language(self, event: models.PostbackEvent, payload: Dict) -> None:
+        """確定のときだけ言語を変える。期限切れ・再タップ・別グループは無視する。"""
+
+        group_id = event.group_id or ""
+        action, spec = parse_postback(payload, group_id=group_id)
+        if action not in {"ok", "cancel"} or spec is None:
+            logger.info(
+                "Destructive language confirmation ignored",
+                extra={"group_id": group_id, "reason": action},
+            )
+            return
+        issued = str(payload.get("id") or "")
+        if action == "cancel":
+            status = consume_confirmation(self._repo, group_id, issued)
+            if status != "applied":
+                logger.info(
+                    "Destructive language confirmation ignored",
+                    extra={"group_id": group_id, "reason": status},
+                )
+                return
+            if event.reply_token:
+                notice = localize_notice(
+                    cancel_text(spec.family),
+                    spec.family,
+                    self._interface_translate(),
+                )
+                self._line.reply_text(event.reply_token, notice)
+            return
+        try:
+            status = commit_confirmed_change(self._repo, group_id, issued, spec)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Destructive language save failed; confirmation was not consumed",
+                extra={"group_id": group_id},
+            )
+            raise
+        if status != "applied":
+            logger.info(
+                "Destructive language confirmation ignored",
+                extra={"group_id": group_id, "reason": status},
+            )
+            return
+        if event.reply_token:
+            url = self._language_settings_url(group_id, spec.family)
+            self._reply_link_card(
+                event.reply_token,
+                result_text(
+                    self._repo,
+                    group_id,
+                    spec,
+                    url=url,
+                    translate=self._interface_translate(),
+                ),
+                lang=spec.family,
+                url=url,
+            )
 
     def _handle_language_confirm(self, event: models.PostbackEvent, payload: Dict) -> None:
         action = payload.get("action")
@@ -108,7 +181,12 @@ class PostbackHandler:
                 )
                 return
             if event.reply_token and bundle.texts:
-                self._line.reply_text(event.reply_token, bundle.texts[0])
+                self._reply_link_card(
+                    event.reply_token,
+                    bundle.texts[0],
+                    lang=primary_language,
+                    url=self._language_settings_url(event.group_id, primary_language),
+                )
             if bundle.notice_kind == "stale":
                 logger.info(
                     "Stale language confirmation ignored",
@@ -146,34 +224,71 @@ class PostbackHandler:
 
         if not event.reply_token or not event.group_id:
             return
-        action = event.data.split("=", 1)[1]
+        action, _, query = event.data.split("=", 1)[1].partition("&")
+        ui = ""
+        if query.startswith("ui="):
+            ui = query.split("=", 1)[1]
         records = self._language_records(event.group_id)
         codes = [code for code, _name in records if code]
-        family = menu_family(codes)
+        family = speaker_ui_family("", ui) if ui else "en"
         url = self._language_settings_url(event.group_id, family)
         if action == "help":
-            english = howto_prompt(family="en")
-            static = {name: howto_prompt(family=name) for name in ("ja", "zh", "ko", "th")}
+            english = howto_prompt(family="en", bot_name=self._bot_mention_name)
+            static = {
+                name: howto_prompt(family=name, bot_name=self._bot_mention_name)
+                for name in ("ja", "zh", "ko", "th")
+            }
         else:
             english = current_languages_base_text(records)
             static = {
                 name: current_languages_localized_text(records, name) or ""
                 for name in ("ja", "zh", "ko", "th")
             }
-        text = group_language_copy(
-            codes,
+        text = single_language_copy(
+            lang=family,
             english=english,
             static=static,
             url=url,
-            translate=self._interface_translate(),
         )
         quick_reply = language_quick_replies(family, url)
-        message = {"type": "text", "text": text[:5000], "quickReply": {"items": quick_reply}}
+        label, alt = settings_link_copy(family, self._interface_translate())
+        rendered = render_guidance(
+            settings_page_card(text, lang=family, url=url, label=label, alt_text=alt)
+        )
+        message = rendered.flex
+        if message is None:
+            message = rendered.plain_messages[0] if rendered.plain_messages else {"type": "text", "text": text[:5000]}
+        else:
+            message = dict(message)
+        if quick_reply:
+            message["quickReply"] = {"items": quick_reply}
         reply_messages = getattr(self._line, "reply_messages", None)
         if reply_messages:
             reply_messages(event.reply_token, [message])
             return
-        self._line.reply_text(event.reply_token, message["text"])
+        body, _found = split_urls(text)
+        self._line.reply_text(event.reply_token, (body or text)[:5000])
+
+    def _reply_link_card(self, reply_token: str, text: str, *, lang: str, url: str = "") -> None:
+        """説明文は Flex の本文、設定ページの URL はボタン。URL が無ければ平文。"""
+
+        body, found = split_urls(text or "")
+        link = (url or "").strip() or next((item for item in found if "group-languages" in item), "")
+        if not link and found:
+            link = found[0]
+        shown = (body or text or "").strip()
+        if not link:
+            self._line.reply_text(reply_token, shown[:5000])
+            return
+        label, alt = settings_link_copy(lang or "en", self._interface_translate())
+        rendered = render_guidance(
+            settings_page_card(shown, lang=lang or "en", url=link, label=label, alt_text=alt)
+        )
+        reply_messages = getattr(self._line, "reply_messages", None)
+        if rendered.flex is not None and callable(reply_messages):
+            reply_messages(reply_token, [rendered.flex])
+            return
+        self._line.reply_text(reply_token, shown[:5000])
 
     def _interface_translate(self):
         translate = getattr(self._interface_translation, "translate", None)

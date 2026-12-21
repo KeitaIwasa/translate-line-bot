@@ -187,6 +187,7 @@ def test_plan_link_is_a_button_and_long_urls_stay_text():
     assert button["template"]["actions"][0]["uri"] == "https://short.example.com/cs"
     assert button["template"]["text"] == "Plans and prices"
     assert button["template"]["actions"][0]["label"] == "See plans"
+    assert "http" not in button["altText"]
 
     too_long = build_plan_link_message(
         "https://short.example.com/cs",
@@ -326,10 +327,14 @@ def test_language_changes_during_quota_pause_keep_the_reason():
     _assert_quota_pause(repo)
 
     handler._handle_command(_build_event("remove Japanese"), "remove Japanese")
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="group")
     assert "ja" not in {code.lower() for code in repo.languages}
     _assert_quota_pause(repo)
 
     handler._handle_command(_build_event("English and Korean"), "English and Korean")
+    accept_destructive(line, repo, group_id="group")
     assert {code.lower() for code in repo.languages} == {"en", "ko"}
     _assert_quota_pause(repo)
 
@@ -368,11 +373,15 @@ def test_language_changes_unknown_pause_and_resume_keep_billing_pause():
     assert repo.paused_reason == "billing"
 
     handler._handle_command(_build_event("remove Japanese"), "remove Japanese")
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="group")
     assert "ja" not in {code.lower() for code in repo.languages}
     assert repo.paused_reason == "billing"
     assert repo.translation_enabled is False
 
     handler._handle_command(_build_event("English and Korean"), "English and Korean")
+    accept_destructive(line, repo, group_id="group")
     assert {code.lower() for code in repo.languages} == {"en", "ko"}
     assert repo.paused_reason == "billing"
 
@@ -407,6 +416,9 @@ def test_downgraded_group_can_remove_one_language_while_still_over_the_plan_limi
     handler = _with_checkout(_build_handler(repo, line, RecordingTranslationService()))
 
     handler._handle_command(_build_event("remove Vietnamese"), "remove Vietnamese")
+    from tests.destructive_confirm_support import accept_destructive
+
+    accept_destructive(line, repo, group_id="group")
 
     assert "vi" not in {code.lower() for code in repo.languages}
     assert len(repo.languages) == 4

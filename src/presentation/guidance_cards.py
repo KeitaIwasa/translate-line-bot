@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from .list_layout import normalize_inline_lists
-from .rich_message import GuidanceMessage, RichButton, split_urls
+from .rich_message import ALT_TEXT_LIMIT, GuidanceMessage, RichButton, split_urls, truncate_utf16, utf16_len
 
 # 英語ラベルを先に書き、同じキーの翻訳を続ける。クイックリプライの表示は 20 文字以内。
 _LABELS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -230,15 +232,136 @@ def command_quick_replies(lang: str, bot_name: str) -> tuple[RichButton, ...]:
     return tuple(replies)
 
 
+_SETTINGS_BUTTON_LIMIT = 20
+_SETTINGS_LABEL_EN = "Language settings"
+
+
+def settings_link_copy(lang: str, translate=None) -> tuple[str, str]:
+    """言語設定ボタンと altText。ボタンは20文字以内。長い訳や失敗は英語。"""
+
+    label = localized_label("language_settings", lang) or _SETTINGS_LABEL_EN
+    base = (lang or "en").strip().lower().replace("_", "-").split("-", 1)[0]
+    known = {prefix for prefix, _text in _LABELS["language_settings"]}
+    if base in known and utf16_len(label) <= _SETTINGS_BUTTON_LIMIT:
+        return label, label
+    translated = _translate_settings_label(translate, base)
+    if utf16_len(translated) > ALT_TEXT_LIMIT:
+        translated = _SETTINGS_LABEL_EN
+    button = translated if utf16_len(translated) <= _SETTINGS_BUTTON_LIMIT else _SETTINGS_LABEL_EN
+    return button, translated
+
+
+def _translate_settings_label(translate, language: str) -> str:
+    if not callable(translate) or not language or language == "en":
+        return _SETTINGS_LABEL_EN
+    try:
+        rows = translate(_SETTINGS_LABEL_EN, [language])
+    except Exception:
+        return _SETTINGS_LABEL_EN
+    if not rows:
+        return _SETTINGS_LABEL_EN
+    first = rows[0]
+    text = getattr(first, "text", "") if not isinstance(first, str) else first
+    cleaned = (text or "").strip()
+    if not cleaned or cleaned == _SETTINGS_LABEL_EN:
+        return _SETTINGS_LABEL_EN
+    return cleaned
+
+
+def settings_page_card(
+    text: str,
+    *,
+    lang: str,
+    url: str,
+    label: str,
+    alt_text: str,
+) -> GuidanceMessage:
+    """説明文は本文のまま、設定ページの URL はボタンの裏に置く。"""
+
+    body, _urls = split_urls(text or "")
+    shown = body.strip()
+    button_label = truncate_utf16((label or "").strip(), _SETTINGS_BUTTON_LIMIT) or _SETTINGS_LABEL_EN
+    if utf16_len(button_label) > _SETTINGS_BUTTON_LIMIT:
+        button_label = _SETTINGS_LABEL_EN
+    alt = (alt_text or "").strip() or button_label
+    if utf16_len(alt) > ALT_TEXT_LIMIT:
+        alt = _SETTINGS_LABEL_EN
+    buttons: tuple[RichButton, ...] = ()
+    link = (url or "").strip()
+    if link:
+        buttons = (RichButton(label=button_label, uri=link, style="primary"),)
+    return _card(
+        title_key="language_settings",
+        lang=lang,
+        body=shown,
+        plain_text=shown,
+        buttons=buttons,
+        alt_text=alt,
+    )
+
+
+def attach_settings_button(
+    card: GuidanceMessage,
+    *,
+    url: str,
+    label: str,
+    alt_text: str,
+) -> GuidanceMessage:
+    """本文に URL が無い案内へ、言語設定ページのボタンを足す。"""
+
+    link = (url or "").strip()
+    if not link:
+        return card
+    if any("group-languages" in (button.uri or "") for button in card.buttons):
+        alt = (card.alt_text or alt_text or "").strip()
+        return replace(card, alt_text=alt) if alt and not card.alt_text else card
+    button_label = truncate_utf16((label or "").strip(), _SETTINGS_BUTTON_LIMIT) or _SETTINGS_LABEL_EN
+    alt = (alt_text or card.alt_text or button_label).strip()
+    if utf16_len(alt) > ALT_TEXT_LIMIT:
+        alt = _SETTINGS_LABEL_EN
+    return replace(
+        card,
+        buttons=(RichButton(label=button_label, uri=link, style="primary"), *card.buttons),
+        alt_text=alt,
+    )
+
+
 def link_buttons(text: str, *, lang: str) -> tuple[str, tuple[RichButton, ...]]:
-    """本文中の URL をボタンへ移す。お問い合わせ URL だけラベルを分ける。"""
+    """本文中の URL をボタンへ移す。設定ページとお問い合わせはラベルを分ける。"""
 
     body, urls = split_urls(text)
     buttons: list[RichButton] = []
     for url in urls:
-        key = "contact" if "contact" in url.lower() else "open_link"
-        buttons.append(RichButton(label=localized_label(key, lang), uri=url, style="primary"))
+        lowered = url.lower()
+        if "contact" in lowered:
+            key = "contact"
+        elif "group-languages" in lowered:
+            key = "language_settings"
+        else:
+            key = "open_link"
+        label = localized_label(key, lang)
+        if key == "language_settings":
+            label = truncate_utf16(label, _SETTINGS_BUTTON_LIMIT) or _SETTINGS_LABEL_EN
+        buttons.append(RichButton(label=label, uri=url, style="primary"))
     return body.strip(), tuple(buttons)
+
+
+def _plain_keeping_other_urls(text: str) -> str:
+    """設定ページの URL は平文に残さない。お問い合わせなど他の URL は残す。"""
+
+    body, urls = split_urls(text or "")
+    others = [url for url in urls if "group-languages" not in url.lower()]
+    if others:
+        return (text or "").strip()
+    return body.strip()
+
+
+def _settings_alt(lang: str, buttons: tuple[RichButton, ...]) -> str:
+    if any("group-languages" in (button.uri or "") for button in buttons):
+        label = localized_label("language_settings", lang) or _SETTINGS_LABEL_EN
+        if utf16_len(label) <= ALT_TEXT_LIMIT:
+            return label
+    return ""
 
 
 def _card(
@@ -249,11 +372,13 @@ def _card(
     plain_text: str = "",
     buttons: tuple[RichButton, ...] = (),
     quick_replies: tuple[RichButton, ...] = (),
+    alt_text: str = "",
 ) -> GuidanceMessage:
     shown = (body or "").strip()
     return GuidanceMessage(
         title=localized_label(title_key, lang),
         body=shown,
+        alt_text=(alt_text or "").strip(),
         plain_text=(plain_text or shown).strip(),
         buttons=buttons,
         quick_replies=quick_replies,
@@ -272,8 +397,9 @@ def join_card(extra: str = "") -> GuidanceMessage:
         title_key="language_settings",
         lang="en",
         body=body,
-        plain_text=f"{JOIN_GUIDANCE}\n\n{note}",
+        plain_text=_plain_keeping_other_urls(f"{JOIN_GUIDANCE}\n\n{note}"),
         buttons=buttons,
+        alt_text=_settings_alt("en", buttons),
     )
 
 
@@ -294,8 +420,9 @@ def howto_card(text: str, *, lang: str) -> GuidanceMessage:
         title_key="how_to_use",
         lang=lang,
         body=body or normalized,
-        plain_text=normalized,
+        plain_text=_plain_keeping_other_urls(normalized),
         buttons=buttons,
+        alt_text=_settings_alt(lang, buttons),
     )
 
 
@@ -308,8 +435,9 @@ def settings_help_card(text: str, *, lang: str) -> GuidanceMessage:
         title_key="language_settings",
         lang=lang,
         body=body or normalized,
-        plain_text=normalized,
+        plain_text=_plain_keeping_other_urls(normalized),
         buttons=buttons,
+        alt_text=_settings_alt(lang, buttons),
     )
 
 
@@ -330,6 +458,31 @@ def unknown_command_card(text: str, *, lang: str, bot_name: str) -> GuidanceMess
     )
 
 
+def destructive_confirm_card(  # pylint: disable=too-many-arguments
+
+    body: str,
+    *,
+    title: str,
+    confirm_label: str,
+    cancel_label: str,
+    confirm_data: str,
+    cancel_data: str,
+) -> GuidanceMessage:
+    """破壊的な言語変更の確認。確定とキャンセルは postback。"""
+
+    text = (body or "").strip()
+    return GuidanceMessage(
+        title=(title or "").strip(),
+        body=text,
+        alt_text=text or title,
+        plain_text=text,
+        buttons=(
+            RichButton(label=confirm_label, data=confirm_data, style="primary"),
+            RichButton(label=cancel_label, data=cancel_data, style="secondary"),
+        ),
+    )
+
+
 def language_reset_card(text: str, *, lang: str) -> GuidanceMessage:
     """言語設定を消したあとの再設定案内。URL はボタンへ移す。"""
 
@@ -339,8 +492,9 @@ def language_reset_card(text: str, *, lang: str) -> GuidanceMessage:
         title_key="language_settings",
         lang=lang,
         body=body or normalized,
-        plain_text=normalized,
+        plain_text=_plain_keeping_other_urls(normalized),
         buttons=buttons,
+        alt_text=_settings_alt(lang, buttons),
     )
 
 
