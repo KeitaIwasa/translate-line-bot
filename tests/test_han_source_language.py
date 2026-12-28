@@ -1,6 +1,8 @@
 from src.domain.services.han_source_language import (
     _CHINESE_SPECIFIC_SIMPLIFIED,
     _CHINESE_SPECIFIC_TRADITIONAL,
+    _SIMPLIFIED_ONLY,
+    _TRADITIONAL_ONLY,
     canonical_language_code,
     chinese_script_variant,
     han_only_letters,
@@ -75,7 +77,7 @@ def test_chinese_specific_sets_exclude_standard_japanese_kanji():
         assert char in japanese
         assert char not in _CHINESE_SPECIFIC_SIMPLIFIED
         assert char not in _CHINESE_SPECIFIC_TRADITIONAL
-    for char in "们这吗么说请谢经过时间问钱买卖车飞饭":
+    for char in "们这吗说请谢经过时间问钱买卖车飞饭":
         assert char not in japanese
         assert char in _CHINESE_SPECIFIC_SIMPLIFIED
     for char in "們嗎沒說錢":
@@ -87,6 +89,45 @@ def test_japanese_kanji_words_are_not_forced_to_chinese():
     for text in ("写真", "医院", "区役所", "現金", "現在", "東西", "売買", "車両", "飲食", "会社"):
         assert resolve_han_chinese_source(text, ["ja", "zh"]) is None
         assert resolve_han_chinese_source(text, ["ja", "zh-tw"]) is None
+
+
+def _encodable(char: str, encoding: str) -> bool:
+    try:
+        char.encode(encoding)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def test_script_only_sets_exclude_shared_simplified_and_traditional_chars():
+    shared = "里后面台干余云只周系表布才采丑冲斗范丰谷回伙姜借克困累了蒙曲舍升松向游郁御占折征症志注准制致么机"
+    for char in shared:
+        assert char not in _SIMPLIFIED_ONLY
+        assert char not in _TRADITIONAL_ONLY
+        assert char not in _CHINESE_SPECIFIC_SIMPLIFIED
+        assert char not in _CHINESE_SPECIFIC_TRADITIONAL
+    for char in _SIMPLIFIED_ONLY | _CHINESE_SPECIFIC_SIMPLIFIED:
+        assert not _encodable(char, "cp950")
+    for char in _TRADITIONAL_ONLY | _CHINESE_SPECIFIC_TRADITIONAL:
+        assert not _encodable(char, "gb2312")
+    for char in "们这说请没吗时间车钱买卖饭经过问题发关开会来国学电话":
+        assert not _encodable(char, "cp950")
+        assert char in _SIMPLIFIED_ONLY
+    # 机は簡体字だが cp950 にも入るので、字体の根拠にしない
+    assert _encodable("机", "cp950")
+    assert "机" not in _SIMPLIFIED_ONLY
+    for char in "們這說請沒嗎時間車機錢買賣飯經過問題發關開會來國學電話":
+        assert not _encodable(char, "gb2312")
+        assert char in _TRADITIONAL_ONLY
+
+
+def test_shared_script_words_stay_unresolved_when_both_chinese_are_registered():
+    for text in ("五公里", "三公里", "公里", "后面", "里面", "表面", "以后"):
+        assert chinese_script_variant(text, ignore_japanese_kanji=False) == ""
+        assert resolve_han_chinese_source(text, ["zh", "zh-tw"]) == ""
+        assert resolve_han_chinese_source(text, ["zh", "zh-tw", "en"]) == ""
+    assert resolve_han_chinese_source("这个多少钱", ["zh", "zh-tw"]) == "zh"
+    assert resolve_han_chinese_source("這個多少錢", ["zh", "zh-tw"]) == "zh-tw"
 
 
 def test_group_without_chinese_does_not_force_han_source():

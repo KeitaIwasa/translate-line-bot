@@ -390,6 +390,14 @@ def test_glued_acronym_keeps_following_japanese():
         ("公司", ["en", "zh"], ["en"]),
         # 簡体と繁体の両方があり字体が決まらないときは、中国語を落とさない
         ("了解", ["zh", "zh-tw", "en"], ["zh", "zh-tw", "en"]),
+        ("五公里", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("三公里", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("公里", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("后面", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("里面", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("表面", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("以后", ["zh", "zh-tw"], ["zh", "zh-tw"]),
+        ("五公里", ["zh", "zh-tw", "en"], ["zh", "zh-tw", "en"]),
         # 中国語が無いグループ、かな、ハングルは従来どおり
         ("然後師父的工錢哪裡再給他", ["ja", "en"], ["ja", "en"]),
         ("こんにちは、元気ですか？", ["ja", "en", "th"], ["en", "th"]),

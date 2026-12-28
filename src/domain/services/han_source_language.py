@@ -34,7 +34,7 @@ _LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f\uff21-\uff3a\uff41-\uff5a]+")
 _MAX_EMBEDDED_LATIN_LETTERS = 16
 
 # 片方の字体にしか出ない字。会話でよく出る対応だけを持つ。
-# 谷・后のように、もう一方でも別語として使う字は入れない。
+# 里のように、もう一方の文字コードにも入る字は、下の集合から外す。
 _SIMPLIFIED_TO_TRADITIONAL = (
     ("们", "們"),
     ("这", "這"),
@@ -810,6 +810,16 @@ _SIMPLIFIED_TO_TRADITIONAL = (
     ("师", "師"),
 )
 
+def _encodable_in(char: str, encoding: str) -> bool:
+    """1文字がその文字コードで表せるなら True。"""
+
+    try:
+        char.encode(encoding)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 _SIMPLIFIED_CHARS = frozenset(simp for simp, trad in _SIMPLIFIED_TO_TRADITIONAL if simp != trad)
 _TRADITIONAL_CHARS = frozenset(trad for simp, trad in _SIMPLIFIED_TO_TRADITIONAL if simp != trad)
 # 両方に出る字は字体の根拠にしない。
@@ -817,11 +827,20 @@ _AMBIGUOUS_VARIANT_CHARS = _SIMPLIFIED_CHARS & _TRADITIONAL_CHARS
 _SIMPLIFIED_CHARS -= _AMBIGUOUS_VARIANT_CHARS
 _TRADITIONAL_CHARS -= _AMBIGUOUS_VARIANT_CHARS
 
+# cp950（Big5）に入る字は繁体字でも使う。gb2312 に入る字は簡体字でも使う。
+# 里・么・机のように両方で成立する字は、字体の根拠にしない。
+_SIMPLIFIED_ONLY = frozenset(
+    char for char in _SIMPLIFIED_CHARS if not _encodable_in(char, "cp950")
+)
+_TRADITIONAL_ONLY = frozenset(
+    char for char in _TRADITIONAL_CHARS if not _encodable_in(char, "gb2312")
+)
+
 # 日本語グループでは、常用・人名用・JIS第1水準の標準字体を根拠にしない。
 # 錢・會・們のように、日本語の標準字体ではない中国語字体は残す。
 _JAPANESE_STANDARD_KANJI = standard_japanese_kanji()
-_CHINESE_SPECIFIC_SIMPLIFIED = _SIMPLIFIED_CHARS - _JAPANESE_STANDARD_KANJI
-_CHINESE_SPECIFIC_TRADITIONAL = _TRADITIONAL_CHARS - _JAPANESE_STANDARD_KANJI
+_CHINESE_SPECIFIC_SIMPLIFIED = _SIMPLIFIED_ONLY - _JAPANESE_STANDARD_KANJI
+_CHINESE_SPECIFIC_TRADITIONAL = _TRADITIONAL_ONLY - _JAPANESE_STANDARD_KANJI
 
 
 def canonical_language_code(code: str) -> str:
@@ -916,9 +935,9 @@ def chinese_script_variant(han_text: str, *, ignore_japanese_kanji: bool) -> str
             elif char in _CHINESE_SPECIFIC_TRADITIONAL:
                 traditional += 1
             continue
-        if char in _SIMPLIFIED_CHARS:
+        if char in _SIMPLIFIED_ONLY:
             simplified += 1
-        elif char in _TRADITIONAL_CHARS:
+        elif char in _TRADITIONAL_ONLY:
             traditional += 1
     if simplified and not traditional:
         return "zh"
