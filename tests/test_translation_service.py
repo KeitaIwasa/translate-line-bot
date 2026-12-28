@@ -315,3 +315,102 @@ def test_glued_acronym_keeps_following_japanese():
         "我们明天上午在办公室开会讨论下周的工作计划请大家提前阅读资料。"
     )
     assert _targets_for(text, ["ja", "zh-cn"]) == ["ja", "zh-cn"]
+
+
+@pytest.mark.parametrize(
+    ("text", "languages", "expected"),
+    [
+        # 繁体字の短い文。langdetect は ko と誤るが、zh-tw は翻訳先から外す
+        ("然後師父的工錢哪裡再給他", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("我明天會去公司", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("這個多少錢", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("謝謝", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        # 簡体字。判定が zh-cn でもグループコード zh と同一視する
+        ("我们明天几点见面", ["id", "vi", "zh"], ["id", "vi"]),
+        ("你吃饭了吗", ["ja", "zh"], ["ja"]),
+        ("好的谢谢", ["en", "zh"], ["en"]),
+        (
+            "我们明天上午在办公室开会讨论下周的工作计划请大家提前阅读资料。",
+            ["ja", "zh"],
+            ["ja"],
+        ),
+        (
+            "我們明天上午在辦公室開會討論下週的工作計畫請大家提前閱讀資料。",
+            ["ja", "zh-tw"],
+            ["ja"],
+        ),
+        # ラテン名、数字、通貨、URL、絵文字は漢字判定から外す
+        ("Lily等一下水電會過去", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("浴室的水龍頭要$2000", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("這個多少錢 https://example.com/item", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("這個多少錢😊", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("@Ken 我们明天几点见面", ["id", "vi", "zh"], ["id", "vi"]),
+        # 字体が分かれば反対の字体は変換として残す
+        ("這個多少錢", ["zh", "zh-tw", "en"], ["zh", "en"]),
+        ("我们明天几点见面", ["zh", "zh-tw", "en"], ["zh-tw", "en"]),
+        ("這個多少錢", ["zh", "en"], ["zh", "en"]),
+        ("我们明天几点见面", ["zh-tw", "en"], ["zh-tw", "en"]),
+        # 日本語もあるグループの漢字だけは、字体が決まらなければ従来どおり
+        ("了解", ["ja", "zh"], ["ja", "zh"]),
+        ("祝日", ["ja", "zh"], ["ja", "zh"]),
+        ("請求", ["ja", "zh"], ["ja", "zh"]),
+        ("見積", ["ja", "zh"], ["ja", "zh"]),
+        ("了解", ["ja", "zh-tw"], ["ja", "zh-tw"]),
+        # 日本語が無いグループの漢字だけは中国語とみなす
+        ("了解", ["id", "vi", "zh-tw"], ["id", "vi"]),
+        ("公司", ["en", "zh"], ["en"]),
+        # 簡体と繁体の両方があり字体が決まらないときは、中国語を落とさない
+        ("了解", ["zh", "zh-tw", "en"], ["zh", "zh-tw", "en"]),
+        # 中国語が無いグループ、かな、ハングルは従来どおり
+        ("然後師父的工錢哪裡再給他", ["ja", "en"], ["ja", "en"]),
+        ("こんにちは、元気ですか？", ["ja", "en", "th"], ["en", "th"]),
+        ("明日の会議は3時です", ["ja", "zh"], ["zh"]),
+        ("안녕하세요", ["ko", "zh"], ["zh"]),
+        ("Xin chào, bạn khỏe không?", ["vi", "id", "zh"], ["id", "zh"]),
+        ("Selamat pagi, apa kabar?", ["vi", "id", "zh-tw"], ["vi", "zh-tw"]),
+        # 未登録言語はグループ言語を落とさない
+        ("שלום מה שלומך היום", ["ja", "zh"], ["ja", "zh"]),
+        ("Habari yako leo asubuhi", ["ja", "zh"], ["ja", "zh"]),
+        # 混在文は全言語を残す
+        (
+            "明日の朝に事務所で来週の予定について全員で打ち合わせをします。"
+            "我們明天上午在辦公室開會討論下週的工作計畫請大家提前閱讀資料。",
+            ["ja", "zh-tw"],
+            ["ja", "zh-tw"],
+        ),
+        (
+            "明日のmeetingはonlineでやりますか? Please confirm by tonight.",
+            ["ja", "en"],
+            ["ja", "en"],
+        ),
+        # 翻訳しない入力
+        ("😊", ["id", "vi", "zh-tw"], []),
+        ("12345", ["id", "vi", "zh-tw"], []),
+        ("", ["ja", "zh"], []),
+        ("   ", ["ja", "zh"], []),
+        ("\n\t", ["id", "zh-tw"], []),
+    ],
+)
+def test_source_language_is_dropped_from_translator_targets(text, languages, expected):
+    assert _targets_for(text, languages) == expected
+
+
+def test_zh_cn_detection_matches_group_code_zh(monkeypatch):
+    dummy_client = DummyTranslator(return_value=[TranslationResult(lang="ja", text="ok")])
+    service = TranslationService(dummy_client)
+    monkeypatch.setattr("src.domain.services.translation_service.detect_language", lambda _: "zh-cn")
+    monkeypatch.setattr(
+        "src.domain.services.translation_service.resolve_han_chinese_source",
+        lambda *_args, **_kwargs: None,
+    )
+
+    service.translate(
+        sender_name="Bob",
+        message_text="placeholder",
+        timestamp=datetime.now(tz=timezone.utc),
+        context_messages=_context(),
+        candidate_languages=["ja", "zh", "zh-cn"],
+    )
+
+    assert dummy_client.calls[0].candidate_languages == ["ja"]
+    assert dummy_client.calls[0].source_language == "zh"
