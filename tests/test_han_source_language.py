@@ -39,6 +39,20 @@ def test_han_only_letters_ignores_names_urls_digits_and_emoji():
     assert han_only_letters("   ") == ""
 
 
+def test_latin_prose_with_han_is_not_han_only_chinese():
+    for text in (
+        "The Chinese character 水 means water",
+        "Where is 東京 station?",
+        "Hello 水",
+        "means 水",
+        "Xin chào 水",
+        "iPhone 多少錢",
+    ):
+        assert han_only_letters(text) == ""
+        assert resolve_han_chinese_source(text, ["en", "zh"]) is None
+        assert resolve_han_chinese_source(text, ["en", "zh-tw"]) is None
+
+
 def test_script_heuristic_separates_simplified_and_traditional():
     assert chinese_script_variant("这个多少钱", ignore_japanese_kanji=False) == "zh"
     assert chinese_script_variant("這個多少錢", ignore_japanese_kanji=False) == "zh-tw"

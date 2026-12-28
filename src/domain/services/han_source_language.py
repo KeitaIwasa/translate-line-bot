@@ -28,8 +28,10 @@ _TRADITIONAL_CODES = frozenset({"zh-tw", "zh-hant", "zh-hk", "zh-mo"})
 _SIMPLIFIED_PREFIXES = ("zh-hans-", "zh-cn-")
 _TRADITIONAL_PREFIXES = ("zh-hant-", "zh-tw-", "zh-hk-", "zh-mo-")
 
-# ラテン文字の名前（Lily など）は漢字判定から外す。
+# ラテン文字の語。英語などの本文と、短い名前・略語を分ける。
 _LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f\uff21-\uff3a\uff41-\uff5a]+")
+# 漢字が明らかに多い文に付く、名前や略語1語だけを漢字判定から外す。
+_MAX_EMBEDDED_LATIN_LETTERS = 16
 
 # 片方の字体にしか出ない字。会話でよく出る対応だけを持つ。
 # 谷・后のように、もう一方でも別語として使う字は入れない。
@@ -859,12 +861,30 @@ def group_has_japanese(group_languages: Sequence[str]) -> bool:
 
 
 def han_only_letters(text: str) -> str:
-    """URL・メンション・ラテン名・数字・記号・絵文字を除いた漢字だけを返す。
+    """URL・メンション・数字・記号・絵文字を除いた漢字だけを返す。
 
     かな・ハングル・他の文字が残るときは空文字。漢字が1字も無いときも空。
+    ラテン文字の本文があるときは、漢字だけの中国語とはみなさない。
+    漢字がラテン文字より多く、短いラテン語が1語だけのときは、その語を名前として外す。
     """
 
-    cleaned = _LATIN_RE.sub(" ", _strip_nonlinguistic(_normalize(text or "")))
+    cleaned = _strip_nonlinguistic(_normalize(text or ""))
+    latin_tokens = _LATIN_RE.findall(cleaned)
+    if latin_tokens:
+        latin_letters = sum(len(token) for token in latin_tokens)
+        han_letters = sum(
+            1
+            for char in cleaned
+            if _HAN_RE.match(char) or "\u3400" <= char <= "\u4dbf"
+        )
+        # 英語の文や、漢字よりラテン文字が多い投稿は本文として残す。
+        if (
+            len(latin_tokens) != 1
+            or latin_letters > _MAX_EMBEDDED_LATIN_LETTERS
+            or han_letters <= latin_letters
+        ):
+            return ""
+        cleaned = _LATIN_RE.sub(" ", cleaned, count=1)
     letters: list[str] = []
     for char in cleaned:
         if char.isspace() or _is_emoji(ord(char)):

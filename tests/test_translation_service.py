@@ -345,6 +345,11 @@ def test_glued_acronym_keeps_following_japanese():
         ("這個多少錢 https://example.com/item", ["id", "vi", "zh-tw"], ["id", "vi"]),
         ("這個多少錢😊", ["id", "vi", "zh-tw"], ["id", "vi"]),
         ("@Ken 我们明天几点见面", ["id", "vi", "zh"], ["id", "vi"]),
+        # ラテン文字の本文に漢字が混ざる文は、漢字だけの中国語判定を使わない
+        ("The Chinese character 水 means water", ["en", "zh"], ["zh"]),
+        ("Where is 東京 station?", ["en", "zh"], ["zh"]),
+        ("Hello 水", ["en", "zh"], ["en", "zh"]),
+        ("Xin chào 水", ["vi", "id", "zh"], ["id", "zh"]),
         # 字体が分かれば反対の字体は変換として残す
         ("這個多少錢", ["zh", "zh-tw", "en"], ["zh", "en"]),
         ("我们明天几点见面", ["zh", "zh-tw", "en"], ["zh-tw", "en"]),
