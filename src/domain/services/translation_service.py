@@ -18,6 +18,9 @@ from ..models import ContextMessage, TranslationRequest, TranslationResult
 from ..ports import TranslationPort
 from .han_source_language import (
     canonical_language_code,
+    group_has_chinese,
+    group_has_japanese,
+    han_only_letters,
     is_chinese_language,
     resolve_han_chinese_source,
     same_language,
@@ -102,6 +105,14 @@ def _source_language_for_targets(text: str, candidate_languages: Sequence[str]) 
     han_source = resolve_han_chinese_source(text, candidate_languages)
     if han_source is not None:
         return han_source
+    # 日本語もあるグループの漢字だけで、字体が中国語と決まらないときは翻訳先を落とさない。
+    # langdetect が zh-cn / zh-tw を返しても、写真や現在のような日本語を中国語原文にしない。
+    if (
+        group_has_japanese(candidate_languages)
+        and group_has_chinese(candidate_languages)
+        and han_only_letters(text)
+    ):
+        return ""
     detected = detect_language(text)
     if is_chinese_language(detected):
         return canonical_language_code(detected)

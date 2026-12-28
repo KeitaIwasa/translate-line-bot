@@ -1,10 +1,13 @@
 from src.domain.services.han_source_language import (
+    _CHINESE_SPECIFIC_SIMPLIFIED,
+    _CHINESE_SPECIFIC_TRADITIONAL,
     canonical_language_code,
     chinese_script_variant,
     han_only_letters,
     resolve_han_chinese_source,
     same_language,
 )
+from src.domain.services.japanese_common_kanji import standard_japanese_kanji
 
 
 def test_canonical_chinese_codes_match_group_registry():
@@ -48,6 +51,28 @@ def test_japanese_group_keeps_ambiguous_kanji_unresolved():
     assert resolve_han_chinese_source("祝日", ["ja", "zh-tw"]) is None
     assert resolve_han_chinese_source("這個多少錢", ["ja", "zh-tw"]) == "zh-tw"
     assert resolve_han_chinese_source("我们明天几点见面", ["ja", "zh"]) == "zh"
+
+
+def test_chinese_specific_sets_exclude_standard_japanese_kanji():
+    japanese = standard_japanese_kanji()
+    assert _CHINESE_SPECIFIC_SIMPLIFIED.isdisjoint(japanese)
+    assert _CHINESE_SPECIFIC_TRADITIONAL.isdisjoint(japanese)
+    for char in "写医区現東西車飯飲売買没机請謝買":
+        assert char in japanese
+        assert char not in _CHINESE_SPECIFIC_SIMPLIFIED
+        assert char not in _CHINESE_SPECIFIC_TRADITIONAL
+    for char in "们这吗么说请谢经过时间问钱买卖车飞饭":
+        assert char not in japanese
+        assert char in _CHINESE_SPECIFIC_SIMPLIFIED
+    for char in "們嗎沒說錢":
+        assert char not in japanese
+        assert char in _CHINESE_SPECIFIC_TRADITIONAL
+
+
+def test_japanese_kanji_words_are_not_forced_to_chinese():
+    for text in ("写真", "医院", "区役所", "現金", "現在", "東西", "売買", "車両", "飲食", "会社"):
+        assert resolve_han_chinese_source(text, ["ja", "zh"]) is None
+        assert resolve_han_chinese_source(text, ["ja", "zh-tw"]) is None
 
 
 def test_group_without_chinese_does_not_force_han_source():

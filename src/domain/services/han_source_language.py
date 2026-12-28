@@ -3,7 +3,7 @@
 langdetect は短い漢字文を ko / vi / ja と誤ることがあり、
 簡体字の判定コード zh-cn はグループの zh と一致しない。
 かな・ハングルが無く、グループに中国語があるときは字体で中国語とみなす。
-日本語もあるグループで字体が決まらない漢字だけの文は、従来の判定のままにする。
+日本語もあるグループで字体が決まらない漢字だけの文は、中国語の翻訳先を落とさない。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import re
 import unicodedata
 from typing import Sequence
 
+from .japanese_common_kanji import standard_japanese_kanji
 from .language_detection_service import (
     _HAN_RE,
     _HANGUL_RE,
@@ -814,32 +815,11 @@ _AMBIGUOUS_VARIANT_CHARS = _SIMPLIFIED_CHARS & _TRADITIONAL_CHARS
 _SIMPLIFIED_CHARS -= _AMBIGUOUS_VARIANT_CHARS
 _TRADITIONAL_CHARS -= _AMBIGUOUS_VARIANT_CHARS
 
-# 日本語グループでは、日本語でも書く字（個・謝・給・会・電）を根拠にしない。
-# JIS の漢字集合は這・錢まで含むので使わず、中国語側にしか出ない字だけを見る。
-_CHINESE_SPECIFIC_SIMPLIFIED = frozenset(
-    "们这说吗么为与从东车门问时还没过个样开关长头无爱见听请让认识该进动办对经"
-    "现钱里谢饭师几语应员华万业余买卖产亲价众优传伤儿兴养写军农决况击划则刚创"
-    "别剧劝务劳势区医协单卫厂厅历压县参双变叶号叹吓启响团园圆圣坏块坚坛墙壮声"
-    "壳处备够夹夺奋奖妇妈娇孙宁宝实审宪宫宽宾寻导寿将尔尘尽层属岁岛岭币帅帐带"
-    "帮广庄庆库庙废异弃张弯弹强归当录彻忆忧怀态总恋恳恶恼悯惊惧惨惩惯愤愿戏战"
-    "户执扩扫扬扰抚抛抢护报担拟拥拦拨择挂挥换据掷揽搁搂搅摄摆摇摊敌数断旧显晒"
-    "晓晕暂术机杀杂权条杨极构枪柜标树桥梦检楼欢欧残毁汉汤沟泪泽洁浅浇浊测济浑"
-    "浓涛润涨渐渔温湾湿满滤滥灭灯灵灿炉炼烂烟烦烧热爷牵状犹独狭狮狱猎猪猫献环"
-    "畅疗疮疯痒盐监盖盘睁瞒矿码砖确碍礼祸离种积称税稳穷窃竞笔笼签简篮类粮紧红"
-    "约级纪纯纲纳纵纷纸纹纺纽线练组细织终绍绑结绕绘绝绞统绢绣继绩绪继续绰绳维"
-    "绵综绿缀缅缆缓缔缕编缘缚缝缠缩网罗罚罢联聪肃肠肤肾肿胀胁胆胜胶脏脑脓脚脱"
-    "脸腊腻腾舰舱艰艳艺节芦苍苏茎茧荐荡荣荤药莱莲获莹萝萤营萧萨蒋蓝虏虑虚虫虽"
-    "虾蚁蚂蚕蛮蜡蝇蝉补衬袜袭装裤观规觅视览觉触誉计订认讨让训议讯记讲讳讶许论"
-    "讽设访诀证评识诈诉诊词译试诗诚话诞询该详语误诱说请诸诺读课谁调谅谈谊谋谎"
-    "谐谓谜谢谣谦谨谱贝负贡财责贤败账货质贩贪贫购贯贱贴贵贷贸费贺贼贿赃资赋赌"
-    "赎赏赐赔赖赚赛赞赠赢赶趋跃践踪躯轨转轮软轰轴轻载轿较辅辆辈辉输辖辞辩边辽"
-    "达迁迈运远违连迟迹适选逊递逻遗邮邻郑酱酿释鉴针钉钓钙钝钞钟钢钥钦钧钩钮钱"
-    "钳钻铁铃铅铜铝银铸铺链销锁锅锈锋锌锐错锡锣锤锦键锯锰锻镀镇镜镰镶闪闭闯闲"
-    "闷闸闹闻闽阀阁阅阎阐阔队阳阴阵阶际陆陈陕险随隐难雾静韩页顶项顺须顽顾顿颁"
-    "颂预领颈频颗题颜额颠风飞饥饭饮饰饱饲饵饶饺饼饿馅馆馈馋馒马驱驳驴驶驻驼驾"
-    "骂骄骆验骑骗骚骤鱼鲁鲜鲤鲨鲸鳄鸟鸡鸣鸥鸦鸭鸽鸿鹅鹊鹏鹤鹰麦黄齐齿龄龙龟"
-)
-_CHINESE_SPECIFIC_TRADITIONAL = frozenset("們這說嗎麼裡錢會國點辦對經現")
+# 日本語グループでは、常用・人名用・JIS第1水準の標準字体を根拠にしない。
+# 錢・會・們のように、日本語の標準字体ではない中国語字体は残す。
+_JAPANESE_STANDARD_KANJI = standard_japanese_kanji()
+_CHINESE_SPECIFIC_SIMPLIFIED = _SIMPLIFIED_CHARS - _JAPANESE_STANDARD_KANJI
+_CHINESE_SPECIFIC_TRADITIONAL = _TRADITIONAL_CHARS - _JAPANESE_STANDARD_KANJI
 
 
 def canonical_language_code(code: str) -> str:
@@ -904,7 +884,7 @@ def han_only_letters(text: str) -> str:
 def chinese_script_variant(han_text: str, *, ignore_japanese_kanji: bool) -> str:
     """字体だけで簡体字か繁体字かを返す。決まらなければ空。
 
-    日本語もあるグループでは、日本語の常用漢字にも出る字を根拠にしない。
+    日本語もあるグループでは、常用・人名用・JIS第1水準の標準字体を根拠にしない。
     """
 
     simplified = 0
@@ -953,7 +933,7 @@ def resolve_han_chinese_source(text: str, group_languages: Sequence[str]) -> str
     }
 
     if ignore_japanese and not variant:
-        # 了解・祝日のように日本語とも中国語とも読める。従来の判定を残す。
+        # 了解・写真のように日本語とも中国語とも読める。翻訳先の除外はしない。
         return None
 
     if variant:
